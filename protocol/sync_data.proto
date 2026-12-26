@@ -1,0 +1,299 @@
+// 同步数据的字段编号。手机端（Kotlin）和桌面端（Rust）各有自己的类型，编号以这份文件为准，两边的测试都会逐条核对。
+// Field numbers of the synchronized data. The Kotlin and Rust clients keep their own types; this file is the
+// reference, and a test on each side compares them field by field.
+//
+// 规则 / Rules
+// - 已经发布的编号不能改、不能挪作他用。新字段只加在消息末尾，编号连续。
+//   Never change or reuse a published number. Append new fields with the next number.
+// - 旧版本遇到不认识的字段会拒绝或丢弃，新字段发布前要先想好旧版本怎么办。
+//   Older versions reject or drop unknown fields. Decide what they should do before a new field ships.
+// - 标量等于默认值时不写出；optional 字段没有值才不写出，空字符串和 0 要写出。
+//   A plain scalar is left out when it has its default value. An optional one is left out only when it is absent.
+// - 字段名同时是 JSON 备份里的键名。
+//   Field names are also the keys of the JSON backup.
+syntax = "proto3";
+
+package neriplayer.sync;
+
+message SyncData {
+  string version = 1;  // 缺省 "2.0" / defaults to "2.0"
+  string deviceId = 2;
+  string deviceName = 3;
+  int64 lastModified = 4;
+  repeated SyncPlaylist playlists = 5;
+  repeated SyncFavoritePlaylist favoritePlaylists = 6;
+  repeated SyncRecentPlay recentPlays = 7;
+  repeated SyncLogEntry syncLog = 8;
+  repeated SyncRecentPlayDeletion recentPlayDeletions = 9;
+  repeated SyncTrackStat playbackStats = 10;
+  int64 playbackStatsClearedAt = 11;
+  repeated SyncPlaybackStatBucket playbackStatBuckets = 12;
+  repeated SyncPlaylistSongDeletion playlistSongDeletions = 13;
+  repeated SyncPlaylistUsageStat playlistUsageStats = 14;
+  repeated SyncLocalPlaylistPlaybackStat localPlaylistPlaybackStats = 15;
+  repeated SyncLocalPlaylistPlaybackBucket localPlaylistPlaybackBuckets = 16;
+  repeated SyncBiliVideoSkipRule biliVideoSkipRules = 17;
+  repeated SyncSong lyricOverrides = 18;
+  repeated SyncPlaylistUsageDeletion playlistUsageDeletions = 19;
+  repeated SyncDislikeEntry dislikeEntries = 20;
+  repeated SyncDislikeDeletion dislikeDeletions = 21;
+}
+
+message SyncPlaylist {
+  int64 id = 1;
+  string name = 2;
+  repeated SyncSong songs = 3;
+  int64 createdAt = 4;
+  int64 modifiedAt = 5;
+  bool isDeleted = 6;
+  int32 songOrderVersion = 7;
+}
+
+message SyncSong {
+  int64 id = 1;
+  string name = 2;
+  string artist = 3;
+  string album = 4;
+  int64 albumId = 5;
+  int64 durationMs = 6;
+  optional string coverUrl = 7;
+  optional string mediaUri = 8;
+  int64 addedAt = 9;
+  optional string matchedLyric = 10;
+  optional string matchedTranslatedLyric = 11;
+  optional string matchedLyricSource = 12;
+  optional string matchedSongId = 13;
+  int64 userLyricOffsetMs = 14;
+  optional string customCoverUrl = 15;
+  optional string customName = 16;
+  optional string customArtist = 17;
+  optional string originalName = 18;
+  optional string originalArtist = 19;
+  optional string originalCoverUrl = 20;
+  optional string originalLyric = 21;
+  optional string originalTranslatedLyric = 22;
+  optional string channelId = 23;
+  optional string audioId = 24;
+  optional string subAudioId = 25;
+  optional string playlistContextId = 26;
+  repeated SyncCausalToken syncMembershipTokens = 27;
+  int32 syncMetadataVersion = 28;
+  optional int64 legacyAddedAt = 29;
+  int64 lyricSyncRevision = 30;
+  optional bool lyricSyncEdited = 31;
+  optional string matchedRomanizedLyric = 32;
+  optional string originalRomanizedLyric = 33;
+}
+
+message SyncRecentPlay {
+  int64 songId = 1;
+  SyncSong song = 2;
+  int64 playedAt = 3;
+  string deviceId = 4;
+  int64 resumePositionMs = 5;
+}
+
+message SyncRecentPlayDeletion {
+  int64 songId = 1;
+  string album = 2;
+  optional string mediaUri = 3;
+  int64 deletedAt = 4;
+  string deviceId = 5;
+}
+
+message SyncPlaylistSongDeletion {
+  int64 playlistId = 1;
+  int64 songId = 2;
+  string album = 3;
+  optional string mediaUri = 4;
+  int64 deletedAt = 5;
+  string deviceId = 6;
+  repeated SyncCausalToken removedMembershipTokens = 7;
+}
+
+message SyncFavoritePlaylist {
+  int64 id = 1;
+  string name = 2;
+  optional string coverUrl = 3;
+  int32 trackCount = 4;
+  string source = 5;
+  repeated SyncSong songs = 6;
+  int64 addedTime = 7;
+  int64 modifiedAt = 8;  // 缺省值是 addedTime，不是 0 / defaults to addedTime, not 0
+  bool isDeleted = 9;
+  int64 sortOrder = 10;  // 缺省值是 addedTime，不是 0 / defaults to addedTime, not 0
+  optional string browseId = 11;
+  optional string playlistId = 12;
+  optional string subtitle = 13;
+}
+
+message SyncLogEntry {
+  int64 timestamp = 1;
+  string deviceId = 2;
+  SyncAction action = 3;
+  optional int64 playlistId = 4;
+  optional int64 songId = 5;
+  optional string details = 6;
+}
+
+enum SyncAction {
+  CREATE_PLAYLIST = 0;
+  DELETE_PLAYLIST = 1;
+  RENAME_PLAYLIST = 2;
+  ADD_SONG = 3;
+  REMOVE_SONG = 4;
+  REORDER_SONGS = 5;
+  PLAY_SONG = 6;
+}
+
+message SyncPlaybackCounterShard {
+  string deviceId = 1;
+  int64 epochStartedAt = 2;
+  int64 totalListenMs = 3;
+  int32 playCount = 4;
+  int64 firstPlayedAt = 5;
+  int64 lastPlayedAt = 6;
+  optional string recordedLocalDate = 7;
+}
+
+message SyncTrackStat {
+  string identityKey = 1;
+  string name = 2;
+  string artist = 3;
+  string album = 4;
+  int64 totalListenMs = 5;
+  int32 playCount = 6;
+  int64 lastPlayedAt = 7;
+  int64 firstPlayedAt = 8;
+  optional string coverUrl = 9;
+  int64 durationMs = 10;
+  optional string mediaUri = 11;
+  int64 id = 12;
+  int64 albumId = 13;
+  int64 counterBaseListenMs = 14;
+  int32 counterBasePlayCount = 15;
+  repeated SyncPlaybackCounterShard counterShards = 16;
+  repeated SyncTrackMood moods = 17;
+}
+
+message SyncTrackMood {
+  string source = 1;
+  string moods = 2;
+  string tags = 3;
+  optional int32 bpm = 4;
+  optional string subject = 5;
+  int32 revision = 6;
+}
+
+message SyncPlaybackStatBucket {
+  int64 dayStartAt = 1;
+  string identityKey = 2;
+  string name = 3;
+  string artist = 4;
+  string album = 5;
+  int64 totalListenMs = 6;
+  int32 playCount = 7;
+  int64 lastPlayedAt = 8;
+  int64 firstPlayedAt = 9;
+  optional string coverUrl = 10;
+  int64 durationMs = 11;
+  optional string mediaUri = 12;
+  int64 id = 13;
+  int64 albumId = 14;
+  int64 counterBaseListenMs = 15;
+  int32 counterBasePlayCount = 16;
+  repeated SyncPlaybackCounterShard counterShards = 17;
+  optional string recordedLocalDate = 18;
+  repeated SyncPlaybackHourTotal hourlyTotals = 19;
+}
+
+message SyncPlaylistUsageStat {
+  string playlistKey = 1;
+  string source = 2;
+  int64 id = 3;
+  optional string subtype = 4;
+  string name = 5;
+  optional string coverUrl = 6;
+  int32 trackCount = 7;
+  int64 lastOpenedAt = 8;
+  int64 firstOpenedAt = 9;
+  int32 openCount = 10;
+  int64 counterBaseOpenCount = 11;
+  repeated SyncPlaybackCounterShard counterShards = 12;
+  int64 fid = 13;
+  int64 mid = 14;
+  optional string browseId = 15;
+  optional string playlistId = 16;
+  optional string subtitle = 17;
+  repeated SyncCausalToken observedDeletionTokens = 18;
+}
+
+message SyncPlaylistUsageDeletion {
+  string playlistKey = 1;
+  repeated SyncCausalToken deletionTokens = 2;
+  int64 deletedAt = 3;
+}
+
+message SyncLocalPlaylistPlaybackStat {
+  int64 playlistId = 1;
+  int64 totalPlayCount = 2;
+  int64 lastPlayedAt = 3;
+  int64 firstPlayedAt = 4;
+  int64 counterBasePlayCount = 5;
+  repeated SyncPlaybackCounterShard counterShards = 6;
+}
+
+message SyncLocalPlaylistPlaybackBucket {
+  int64 dayStartAt = 1;
+  int64 playlistId = 2;
+  int64 playCount = 3;
+  int64 lastPlayedAt = 4;
+  int64 firstPlayedAt = 5;
+  int64 counterBasePlayCount = 6;
+  repeated SyncPlaybackCounterShard counterShards = 7;
+}
+
+message SyncDislikeEntry {
+  string key = 1;
+  string kind = 2;  // SONG 或 ARTIST，缺省 SONG / SONG or ARTIST, defaults to SONG
+  optional int32 suppressCount = 3;
+  int32 suppressUsed = 4;
+  optional int64 blockUntilMs = 5;
+  bool permanent = 6;
+  int64 createdAtMs = 7;
+  int64 updatedAtMs = 8;
+  optional string title = 9;
+  optional string subtitle = 10;
+}
+
+message SyncDislikeDeletion {
+  string key = 1;
+  string kind = 2;  // SONG 或 ARTIST，缺省 SONG / SONG or ARTIST, defaults to SONG
+  int64 deletedAt = 3;
+}
+
+message SyncPlaybackHourTotal {
+  string deviceId = 1;
+  int64 epochStartedAt = 2;
+  int64 hourStartAt = 3;
+  int32 localHour = 4;
+  int64 totalListenMs = 5;
+}
+
+message SyncBiliVideoSkipInterval {
+  int64 startMs = 1;
+  int64 endMs = 2;
+}
+
+message SyncBiliVideoSkipRule {
+  string bvid = 1;
+  int64 cid = 2;
+  repeated SyncBiliVideoSkipInterval intervals = 3;
+  int64 modifiedAt = 4;
+  bool isDeleted = 5;
+}
+
+message SyncCausalToken {
+  string deviceId = 1;
+  int64 counter = 2;
+}

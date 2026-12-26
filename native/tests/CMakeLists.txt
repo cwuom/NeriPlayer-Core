@@ -1,0 +1,32 @@
+set(NERI_CORE_SANITIZER "none" CACHE STRING "Sanitizer profile of the tests: none or asan-ubsan")
+set_property(CACHE NERI_CORE_SANITIZER PROPERTY STRINGS none asan-ubsan)
+
+find_package(Threads REQUIRED)
+
+set(sanitizer_flags)
+if(NERI_CORE_SANITIZER STREQUAL "asan-ubsan")
+    set(sanitizer_flags -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    foreach(library IN ITEMS neri_dsp_core neri_vocalsep_core neri_lyricalign_core)
+        target_compile_options(${library} PRIVATE ${sanitizer_flags})
+    endforeach()
+elseif(NOT NERI_CORE_SANITIZER STREQUAL "none")
+    message(FATAL_ERROR "Unknown NERI_CORE_SANITIZER=${NERI_CORE_SANITIZER}")
+endif()
+
+function(neri_core_test name library)
+    add_executable(${name} ${name}.cpp)
+    neri_core_compile_options(${name})
+    # 有的测试直接用 assert，发布配置里也不能省掉
+    target_compile_options(${name} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>" ${sanitizer_flags})
+    target_link_options(${name} PRIVATE ${sanitizer_flags})
+    target_link_libraries(${name} PRIVATE ${library} Threads::Threads)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+endfunction()
+
+neri_core_test(neri_dsp_engine_test neri_dsp_core)
+neri_core_test(neri_dsp_chain_test neri_dsp_core)
+neri_core_test(neri_dsp_allocation_test neri_dsp_core)
+neri_core_test(neri_dsp_realtime_test neri_dsp_core)
+neri_core_test(neri_vocalsep_test neri_vocalsep_core)
+neri_core_test(neri_lyricalign_test neri_lyricalign_core)

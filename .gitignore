@@ -1,0 +1,6 @@
+/build/
+/native/build/
+/native/cmake-build-*/
+node_modules/
+__pycache__/
+.DS_Store

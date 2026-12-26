@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Linux, os: ubuntu-latest, sanitizer: none}
+          - {name: Linux ASan + UBSan, os: ubuntu-latest, sanitizer: asan-ubsan}
+          - {name: macOS, os: macos-latest, sanitizer: none}
+          - {name: Windows, os: windows-latest, sanitizer: none}
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DNERI_CORE_SANITIZER=${{ matrix.sanitizer }}
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+
+  android:
+    name: Android NDK (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DNERI_CORE_TESTS=OFF
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake"
+          -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-28
+      - run: cmake --build build --parallel 4
+
+  scripts:
+    name: Scripts and field numbers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node tools/check.mjs
+      - run: npx --yes -p typescript@5.9.3 tsc --noEmit --strict --target ES2023 --lib ES2023 mod/assets/mod/neri-mod.d.ts

@@ -1,0 +1,4 @@
+# 三端都把这些文件原样打包或逐字节比较，任何平台检出都必须是同样的内容
+* text=auto eol=lf
+fixtures/sync/** binary
+youtube/assets/** -text
