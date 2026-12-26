@@ -51,6 +51,7 @@ std::array<float, kParamCount> parameters(int iteration) {
     params[kSpeakerBassHarmonics] = 0.5f;
     params[kSpeakerHighPassHz] = 40.0f + static_cast<float>((iteration * 17) % 360);
     params[kSpeakerLoudness] = static_cast<float>(iteration % 101) / 100.0f;
+    params[kSpeakerLoudnessSoftStart] = static_cast<float>(iteration / 101 % 2);
     params[kCompressorEnabled] = 1.0f;
     params[kCompressorRatio] = 3.0f;
     params[kCompressorMakeupDb] = static_cast<float>(iteration % 19);

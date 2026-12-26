@@ -412,6 +412,7 @@ bool testSpeakerLoudnessStartsContinuouslyAtZero() {
         params[kSpeakerEnabled] = 1.0f;
         params[kSpeakerHighPassHz] = 0.0f;
         params[kSpeakerLoudness] = 0.001f;
+        params[kSpeakerLoudnessSoftStart] = 1.0f;
         Engine engine;
         CHECK(configured(engine, params));
         const auto input = stereoSine(frequency, 0.1f, kSampleRate);
@@ -420,6 +421,25 @@ bool testSpeakerLoudnessStartsContinuouslyAtZero() {
         std::printf("speaker 0.1%% at %.0f Hz: %.6f dB\n", frequency, gainDb);
         CHECK(std::fabs(gainDb) < 0.1);
     }
+    return true;
+}
+
+/** 不用平滑起步时保持原来的强度：默认的 40% 比平滑起步响将近 2 dB，拖到最大时两者相同 */
+bool testSpeakerLoudnessKeepsItsStrengthWithoutSoftStart() {
+    const auto level = [](float loudness, float softStart) {
+        Params params = neutralParams();
+        params[kSpeakerEnabled] = 1.0f;
+        params[kSpeakerHighPassHz] = 0.0f;
+        params[kSpeakerLoudness] = loudness;
+        params[kSpeakerLoudnessSoftStart] = softStart;
+        Engine engine;
+        if (!configured(engine, params)) return 0.0;
+        return 20.0 * std::log10(rms(processFloat(engine, stereoSine(1200.0f, 0.1f, kSampleRate)), kSampleRate));
+    };
+    const double middle = level(0.4f, 0.0f) - level(0.4f, 1.0f);
+    std::printf("speaker 40%% without soft start: %+.3f dB\n", middle);
+    CHECK(middle > 1.0 && middle < 3.0);
+    CHECK(std::fabs(level(1.0f, 0.0f) - level(1.0f, 1.0f)) < 0.05);
     return true;
 }
 
@@ -1141,7 +1161,7 @@ bool testReleasedEngineHandlesAreInvalid() {
 } // namespace
 
 int main() {
-    const std::array<std::pair<const char*, std::function<bool()>>, 38> tests = {{
+    const std::array<std::pair<const char*, std::function<bool()>>, 39> tests = {{
         {"released_engine_handles", testReleasedEngineHandlesAreInvalid},
         {"disabled_passthrough", testDisabledEngineIsBitExactPassthrough},
         {"neutral_transparent", testNeutralEnabledChainIsTransparentForFloat},
@@ -1155,6 +1175,7 @@ int main() {
         {"limiter_ceiling", testLimiterKeepsPeaksBelowCeiling},
         {"speaker_high_pass", testSpeakerHighPassRemovesUnplayableBass},
         {"speaker_loudness_continuity", testSpeakerLoudnessStartsContinuouslyAtZero},
+        {"speaker_loudness_strength", testSpeakerLoudnessKeepsItsStrengthWithoutSoftStart},
         {"speaker_protection_continuity", testSpeakerProtectionSlidesWithoutClearingFilterHistory},
         {"compressor_makeup_continuity", testCompressorMakeupSlidesWithoutAnInstantGainJump},
         {"zero_width_mono", testZeroWidthCollapsesToMono},

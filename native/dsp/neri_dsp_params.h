@@ -4,7 +4,7 @@ namespace neri::dsp {
 
 // Kotlin 的 NeriDspParams 和 Rust 的 dsp::params 与这里的下标逐项一致，两边都有测试读这个文件核对。
 // 只在末尾追加，改动时同时提升版本号
-constexpr int kParamLayoutVersion = 2;
+constexpr int kParamLayoutVersion = 3;
 constexpr int kGraphicBandCount = 10;
 constexpr int kParametricBandCount = 10;
 constexpr int kParametricBandStride = 5;
@@ -67,11 +67,14 @@ enum Param : int {
     // 响度补偿的低频和高频搁架增益，由控制端按播放器音量算好；不用时保持 0
     kLoudnessBassDb,
     kLoudnessTrebleDb,
+    // 1 时扬声器响度从压缩比 1 起步，拖离零点不会跳变；0 时一开始就是 2.5，中段更响。
+    // 桌面端用 1，手机端用 0，两端的听感都和共用之前一样
+    kSpeakerLoudnessSoftStart,
     kParamCount
 };
 
 static_assert(kSpeakerStereoExpand == 103, "existing parameters must keep their positions");
-static_assert(kParamCount == 106, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
+static_assert(kParamCount == 107, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
 static_assert(kBassGainDb == 70 && kStereoWidth == 81, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
 static_assert(kCompressorEnabled == 91 && kSpeakerEnabled == 98, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
 

@@ -361,6 +361,7 @@ struct SpeakerSettings {
     float loudness = 0.0f;
     float clarity = 0.0f;
     float stereoExpand = 0.0f;
+    bool loudnessSoftStart = false;
 };
 
 class SpeakerStage {
@@ -380,6 +381,7 @@ private:
     SpeakerSettings settings_;
     float designedHighPassHz_ = -1.0f;
     float designedLoudness_ = -1.0f;
+    bool designedSoftStart_ = false;
     SmoothedValue highPassFrequency_;
     SmoothedValue expand_;
     StereoBiquad highPassA_;

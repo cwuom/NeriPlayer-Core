@@ -206,7 +206,8 @@ void Engine::applyParams() {
         p(kSpeakerBassHarmonics),
         p(kSpeakerLoudness),
         p(kSpeakerClarity),
-        p(kSpeakerStereoExpand)
+        p(kSpeakerStereoExpand),
+        p(kSpeakerLoudnessSoftStart) >= 0.5f
     });
     output_.setTargets(
         p(kOutputGainDb),

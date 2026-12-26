@@ -25,12 +25,11 @@ int detectorStrideFor(QualityMode quality) {
     return quality == QualityMode::Eco ? 4 : 1;
 }
 
-CompressorSettings speakerBandSettings(float loudness, float ratioBoost) {
+CompressorSettings speakerBandSettings(float loudness, bool softStart, float ratioBoost) {
     CompressorSettings settings;
     settings.enabled = true;
     settings.thresholdDb = -8.0f - 22.0f * loudness;
-    // 强度接近零时压缩比也接近 1，避免刚离开零点就跳升音量
-    settings.ratio = 1.0f + loudness * (1.5f + ratioBoost * loudness);
+    settings.ratio = softStart ? 1.0f + loudness * (1.5f + ratioBoost * loudness) : 2.5f + ratioBoost * loudness;
     settings.attackMs = 4.0f;
     settings.releaseMs = 140.0f;
     settings.kneeDb = 6.0f;
@@ -205,7 +204,7 @@ void SpeakerStage::redesign() {
         // 调整截止频率时保留历史，避免每次拖动都重新启动滤波器
         designedHighPassHz_ = highPassHz;
     }
-    if (designedLoudness_ != settings_.loudness) {
+    if (designedLoudness_ != settings_.loudness || designedSoftStart_ != settings_.loudnessSoftStart) {
         for (auto& filter : crossoverLow_) {
             filter.coefficients = designBiquad(FilterType::LowPass, sampleRate, kSpeakerCrossoverHz, 0.0, 0.7071);
         }
@@ -213,9 +212,10 @@ void SpeakerStage::redesign() {
             filter.coefficients = designBiquad(FilterType::HighPass, sampleRate, kSpeakerCrossoverHz, 0.0, 0.7071);
         }
         const int stride = detectorStrideFor(context_.quality);
-        lowBand_.configure(sampleRate, speakerBandSettings(settings_.loudness, 1.5f), stride);
-        highBand_.configure(sampleRate, speakerBandSettings(settings_.loudness, 2.5f), stride);
+        lowBand_.configure(sampleRate, speakerBandSettings(settings_.loudness, settings_.loudnessSoftStart, 1.5f), stride);
+        highBand_.configure(sampleRate, speakerBandSettings(settings_.loudness, settings_.loudnessSoftStart, 2.5f), stride);
         designedLoudness_ = settings_.loudness;
+        designedSoftStart_ = settings_.loudnessSoftStart;
     }
 }
 
