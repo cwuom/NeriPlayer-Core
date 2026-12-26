@@ -2,7 +2,7 @@
 
 namespace neri::dsp {
 
-// Kotlin 的 NeriDspParams 和 Rust 的 dsp::params 与这里的下标逐项一致，两边都有测试读这个文件核对。
+// Kotlin 的 NeriDspParams 与这里的下标逐项一致，有测试读这个文件核对；Rust 的常量在编译时由这个文件生成。
 // 只在末尾追加，改动时同时提升版本号
 constexpr int kParamLayoutVersion = 3;
 constexpr int kGraphicBandCount = 10;
@@ -74,9 +74,9 @@ enum Param : int {
 };
 
 static_assert(kSpeakerStereoExpand == 103, "existing parameters must keep their positions");
-static_assert(kParamCount == 107, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
-static_assert(kBassGainDb == 70 && kStereoWidth == 81, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
-static_assert(kCompressorEnabled == 91 && kSpeakerEnabled == 98, "parameter layout changed: update Kotlin NeriDspParams and Rust dsp::params");
+static_assert(kParamCount == 107, "parameter layout changed: update Kotlin NeriDspParams and the count in NeriSound.h");
+static_assert(kBassGainDb == 70 && kStereoWidth == 81, "parameter layout changed: update Kotlin NeriDspParams and the count in NeriSound.h");
+static_assert(kCompressorEnabled == 91 && kSpeakerEnabled == 98, "parameter layout changed: update Kotlin NeriDspParams and the count in NeriSound.h");
 
 enum class QualityMode : int {
     Eco = 0,
