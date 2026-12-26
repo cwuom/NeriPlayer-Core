@@ -17,6 +17,7 @@ The parts that every NeriPlayer client shares. [NeriPlayer](https://github.com/c
 | [youtube/assets](./youtube/assets) | Challenge solver scripts for YouTube | Android, desktop |
 | [protocol](./protocol) | Field numbers of the synchronized data | tests of all clients |
 | [fixtures](./fixtures) | Data written by one client and read by the other | tests of all clients |
+| [renovate](./renovate) | Rules for dependency updates | all repositories |
 
 What stays in the clients: JNI, Swift and Rust bridges, audio devices and callbacks, user interfaces, inference runtimes. Models are published as release files, never as commits.
 

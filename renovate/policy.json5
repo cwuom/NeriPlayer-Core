@@ -1,0 +1,73 @@
+// 三个仓库共用的依赖更新规则：NeriPlayer、NeriPlayer-Desktop 和本仓库都从这里继承
+// 各仓库自己的 .github/renovate.json5 只写和那个仓库有关的分组和绑定关系
+// 改这里会同时影响三个仓库。规则怎么用、怎么改见同目录的 README
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  description: "Shared dependency update policy of the NeriPlayer repositories",
+  extends: ["config:recommended", ":semanticCommits", ":semanticCommitTypeAll(chore)"],
+
+  // 每周一凌晨集中处理，控制 CI 用量；看板里手动勾选的更新不受时间和数量限制
+  timezone: "Asia/Shanghai",
+  schedule: ["* 0-7 * * 1"],
+  prConcurrentLimit: 3,
+  prHourlyLimit: 2,
+  // 新版本先放一周，避开刚发布就撤回或被投毒的版本
+  minimumReleaseAge: "7 days",
+  // 补丁和次版本分开开 PR，次版本还在等审批时补丁照常更新
+  separateMinorPatch: true,
+
+  // CI 不能证明播放、同步和发布没有变化，所以都由人合并
+  automerge: false,
+  labels: ["dependencies"],
+  // 按 OSV 数据库检查直接依赖，不依赖仓库的 Dependabot alerts 开关
+  osvVulnerabilityAlerts: true,
+  // 安全修复不等周一，也不等满一周，但同时最多开 5 个，免得一次全开把 CI 占满
+  vulnerabilityAlerts: {prConcurrentLimit: 5},
+
+  // 子模块不归 Renovate 管：歌词和界面的 fork 固定在专门的分支上，跟着 main 走会倒退
+  "git-submodules": {enabled: false},
+
+  // 写在脚本、工作流和容器文件里的版本号，在上一行加注释就会被跟踪：
+  //   # renovate: datasource=github-releases depName=rhysd/actionlint extractVersion=^v(?<version>.+)$
+  //   ACTIONLINT_VERSION: 1.7.12
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/.+\\.ya?ml$/", "/(^|/)(Container|Docker)file$/", "/\\.sh$/"],
+      matchStrings: [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+(?:ARG |readonly )?\\w+(?:=|: *)(?<currentValue>\\S+)",
+      ],
+    },
+  ],
+
+  // 后面的规则覆盖前面的，各仓库的规则排在这些之后
+  // 需要审批的规则必须同时写 groupName（单独开 PR 就写 null），否则它所在的整组都会跟着等审批
+  packageRules: [
+    {
+      description: "没有单独规则的依赖，补丁合成一个 PR，次版本合成一个 PR",
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "dependencies",
+    },
+    {
+      description: "大版本先在看板里勾选，再开 PR",
+      matchUpdateTypes: ["major"],
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: "0.x 的次版本允许不兼容改动，按大版本处理",
+      matchUpdateTypes: ["minor"],
+      matchCurrentVersion: "/^v?0\\./",
+      groupName: null,
+      dependencyDashboardApproval: true,
+    },
+    {
+      description: "GitHub Actions 合成一个 PR，大版本也不用先审批",
+      matchManagers: ["github-actions"],
+      matchDepTypes: ["action"],
+      groupName: "GitHub Actions",
+      separateMinorPatch: false,
+      dependencyDashboardApproval: false,
+      prBodyNotes: ["发布和签名流程不会在 PR 里运行，合并前看一遍这些 Action 的更新说明，合并后留意下一次发布。"],
+    },
+  ],
+}

@@ -17,6 +17,7 @@ NeriPlayer 各端共用的部分。[NeriPlayer](https://github.com/cwuom/NeriPla
 | [youtube/assets](./youtube/assets) | YouTube 的解题脚本 | 安卓、桌面 |
 | [protocol](./protocol) | 同步数据的字段编号 | 各端的测试 |
 | [fixtures](./fixtures/README_ZH.md) | 一端写出、另一端读入的数据 | 各端的测试 |
+| [renovate](./renovate/README_ZH.md) | 依赖更新的规则 | 全部仓库 |
 
 留在客户端的：JNI、Swift、Rust 的桥接，音频设备和回调，界面，推理运行库。模型作为 Release 附件发布，不提交进仓库。
 
