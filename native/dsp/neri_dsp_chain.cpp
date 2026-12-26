@@ -3,6 +3,16 @@
 #include <cstring>
 #include <ctime>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace neri::dsp {
 namespace {
 
@@ -33,9 +43,19 @@ void fadeIn(const ChainBlock& block, int played, int length) {
 }
 
 int64_t threadCpuNanos() {
+#ifdef _WIN32
+    // 单位是 100 ns，系统每十几毫秒才更新一次，只适合看一段时间里的合计
+    FILETIME created{}, exited{}, kernel{}, user{};
+    GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user);
+    const auto ticks = [](const FILETIME& time) {
+        return static_cast<int64_t>((static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
+    };
+    return (ticks(kernel) + ticks(user)) * 100;
+#else
     timespec now{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
     return static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+#endif
 }
 
 float power(const ChainBlock& block) {
