@@ -1,0 +1,24 @@
+# 来源
+
+[English](./PROVENANCE.md) | 中文
+
+这个仓库始于 2026 年 12 月 27 日，内容来自此前在两个客户端里各存一份的文件。更早的历史在两个客户端仓库里：
+
+- 手机端：[cwuom/NeriPlayer@2a8ddebf7](https://github.com/cwuom/NeriPlayer/tree/2a8ddebf7)
+- 桌面端：[cwuom/NeriPlayer-Desktop@f4daa220](https://github.com/cwuom/NeriPlayer-Desktop/tree/f4daa220)
+
+| 本仓库 | 手机端 | 桌面端 | 怎么合并的 |
+| --- | --- | --- | --- |
+| `native/dsp` | `modules/native/src/main/cpp/dsp` | `src-tauri/crates/neri-playback/native/dsp` | 以手机端为底（带效果链），并入桌面端的改动 |
+| `native/lyricalign` | `modules/native/src/main/cpp/lyricalign` | `src-tauri/crates/neri-neural/native/lyricalign` | 桌面端版本，多三处修复 |
+| `native/vocalsep` | `modules/native/src/main/cpp/vocalsep` | `src-tauri/crates/neri-neural/native/vocalsep` | 桌面端版本，只差头文件引用 |
+| `native/tests` | `modules/native/src/main/cpp/tests/dsp` | `src-tauri/crates/neri-playback/native/dsp/tests`、`src-tauri/crates/neri-neural/native/tests` | 两边的测试合在一起 |
+| `mod/assets/mod` | `modules/mod/src/main/assets/mod`、`docs/mod/neri-mod.d.ts` | `src-tauri/crates/neri-mod/assets` | 相同，只有 `neri.js` 的 `boot.absent` 来自桌面端 |
+| `mod/examples` | `docs/mod/examples` | `src-tauri/crates/neri-mod/testdata/examples` | 相同 |
+| `mod/tools` | `tools_pub/mod/build_glyphs.py` |  | 移动 |
+| `youtube/assets` | `modules/platform/src/main/assets/youtube` | `src-tauri/crates/neri-platform/src/api/youtube/assets` | 只差换行符 |
+| `protocol` | `SyncDataModels.kt` 及同目录的模型 | `sync/archive/wire.rs` | 按 Kotlin 类型写出 |
+| `fixtures/sync` | `modules/sync/src/test/resources/sync` | `src-tauri/crates/neri-library/src/sync/archive/fixtures` | 合集，共有的部分相同 |
+| `fixtures/clock` | `modules/ltwlan/src/test/resources/beatsync` | `src-tauri/crates/neri-lanltw/tests/fixtures` | 相同 |
+
+迁移之前这些文件的作者，按两个仓库的提交记录：[cwuom](https://github.com/cwuom)、INTENTION、[Hunter478-cell](https://github.com/Hunter478-cell)。

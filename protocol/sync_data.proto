@@ -1,22 +1,23 @@
-// 同步数据的字段编号。手机端（Kotlin）和桌面端（Rust）各有自己的类型，编号以这份文件为准，两边的测试都会逐条核对。
 // Field numbers of the synchronized data. The Kotlin and Rust clients keep their own types; this file is the
 // reference, and a test on each side compares them field by field.
 //
-// 规则 / Rules
-// - 已经发布的编号不能改、不能挪作他用。新字段只加在消息末尾，编号连续。
-//   Never change or reuse a published number. Append new fields with the next number.
+// - Never change or reuse a published number. Append new fields with the next number.
+// - Older versions reject or drop unknown fields. Decide what they should do before a new field ships.
+// - A plain scalar is left out when it has its default value. An optional one is left out only when it is absent.
+// - Field names are also the keys of the JSON backup.
+//
+// 同步数据的字段编号。手机端（Kotlin）和桌面端（Rust）各有自己的类型，编号以这份文件为准，两边的测试都会逐条核对。
+//
+// - 已经发布的编号不能改，也不能挪作他用。新字段只加在消息末尾，编号连续。
 // - 旧版本遇到不认识的字段会拒绝或丢弃，新字段发布前要先想好旧版本怎么办。
-//   Older versions reject or drop unknown fields. Decide what they should do before a new field ships.
 // - 标量等于默认值时不写出；optional 字段没有值才不写出，空字符串和 0 要写出。
-//   A plain scalar is left out when it has its default value. An optional one is left out only when it is absent.
 // - 字段名同时是 JSON 备份里的键名。
-//   Field names are also the keys of the JSON backup.
 syntax = "proto3";
 
 package neriplayer.sync;
 
 message SyncData {
-  string version = 1;  // 缺省 "2.0" / defaults to "2.0"
+  string version = 1;  // defaults to "2.0" / 缺省 "2.0"
   string deviceId = 2;
   string deviceName = 3;
   int64 lastModified = 4;
@@ -119,9 +120,9 @@ message SyncFavoritePlaylist {
   string source = 5;
   repeated SyncSong songs = 6;
   int64 addedTime = 7;
-  int64 modifiedAt = 8;  // 缺省值是 addedTime，不是 0 / defaults to addedTime, not 0
+  int64 modifiedAt = 8;  // defaults to addedTime, not 0 / 缺省值是 addedTime，不是 0
   bool isDeleted = 9;
-  int64 sortOrder = 10;  // 缺省值是 addedTime，不是 0 / defaults to addedTime, not 0
+  int64 sortOrder = 10;  // defaults to addedTime, not 0 / 缺省值是 addedTime，不是 0
   optional string browseId = 11;
   optional string playlistId = 12;
   optional string subtitle = 13;
@@ -255,7 +256,7 @@ message SyncLocalPlaylistPlaybackBucket {
 
 message SyncDislikeEntry {
   string key = 1;
-  string kind = 2;  // SONG 或 ARTIST，缺省 SONG / SONG or ARTIST, defaults to SONG
+  string kind = 2;  // SONG or ARTIST, defaults to SONG / SONG 或 ARTIST，缺省 SONG
   optional int32 suppressCount = 3;
   int32 suppressUsed = 4;
   optional int64 blockUntilMs = 5;
@@ -268,7 +269,7 @@ message SyncDislikeEntry {
 
 message SyncDislikeDeletion {
   string key = 1;
-  string kind = 2;  // SONG 或 ARTIST，缺省 SONG / SONG or ARTIST, defaults to SONG
+  string kind = 2;  // SONG or ARTIST, defaults to SONG / SONG 或 ARTIST，缺省 SONG
   int64 deletedAt = 3;
 }
 

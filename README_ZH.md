@@ -16,7 +16,7 @@ NeriPlayer 各端共用的部分。[NeriPlayer](https://github.com/cwuom/NeriPla
 | [mod/examples](./mod/examples) | 示例模组，各端会把它们当测试跑 | 全部 |
 | [youtube/assets](./youtube/assets) | YouTube 的解题脚本 | 安卓、桌面 |
 | [protocol](./protocol) | 同步数据的字段编号 | 各端的测试 |
-| [fixtures](./fixtures) | 一端写出、另一端读入的数据 | 各端的测试 |
+| [fixtures](./fixtures/README_ZH.md) | 一端写出、另一端读入的数据 | 各端的测试 |
 
 留在客户端的：JNI、Swift、Rust 的桥接，音频设备和回调，界面，推理运行库。模型作为 Release 附件发布，不提交进仓库。
 
@@ -66,4 +66,4 @@ git submodule update --init --recursive      # 已经克隆过的仓库
 
 ## 来源和许可
 
-[GPL-3.0](./LICENSE)。每个目录从哪里来见 [PROVENANCE.md](./PROVENANCE.md)，他人的作品见 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。
+[GPL-3.0](./LICENSE)。每个目录从哪里来见 [PROVENANCE_ZH.md](./PROVENANCE_ZH.md)，他人的作品见 [THIRD_PARTY_LICENSES_ZH.md](./THIRD_PARTY_LICENSES_ZH.md)。
