@@ -1,0 +1,5 @@
+// 本仓库只有 GitHub Actions 需要更新，规则都在 renovate/policy.json5
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>cwuom/NeriPlayer-Core//renovate/policy.json5"],
+}
