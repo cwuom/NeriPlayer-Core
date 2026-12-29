@@ -90,6 +90,15 @@ int MelRecorder::windowCount() const {
     return static_cast<int>((samples_ + core - 1) / core);
 }
 
+int MelRecorder::completeWindows() const {
+    const int64_t recorded = frames_ + kFirstFrame + kContextMelFrames - kWindowMelFrames;
+    return recorded < 0 ? 0 : static_cast<int>(recorded / kCoreMelFrames) + 1;
+}
+
+double MelRecorder::loudness() const {
+    return std::sqrt(energy_ / static_cast<double>(std::max<int64_t>(samples_, 1)));
+}
+
 void MelRecorder::absorb(const float* resampled, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         energy_ += static_cast<double>(resampled[i]) * resampled[i];
@@ -146,9 +155,8 @@ void MelRecorder::releaseBefore(int index) {
     }
 }
 
-void MelRecorder::window(int index, float* out) const {
-    const double rms = std::sqrt(energy_ / static_cast<double>(std::max<int64_t>(samples_, 1)));
-    const double gain = kTargetRms / (rms + kRmsFloor);
+void MelRecorder::window(int index, double loudness, float* out) const {
+    const double gain = kTargetRms / (loudness + kRmsFloor);
     const float floor = std::log(kPowerFloor);
     const auto lowest = static_cast<float>(kLowestLogPower + 2.0 * std::log(gain));
     const auto shown = [floor](float logPower) { return (std::max(logPower, floor) + 4.0f) / 4.0f; };
