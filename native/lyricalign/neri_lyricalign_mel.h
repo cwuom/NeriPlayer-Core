@@ -18,9 +18,9 @@ constexpr int kContextMelFrames = 2 * kMelFramesPerSecond;
 constexpr int kCoreMelFrames = kWindowMelFrames - 2 * kContextMelFrames;
 
 /**
- * 边收音频边算梅尔谱，收完后按窗口取出模型的输入
+ * 边收音频边算梅尔谱，按窗口取出模型的输入
  *
- * 只保存每帧 80 个频带的对数能量，不保存波形。响度要按整首歌归一化，收完才知道；
+ * 只保存每帧 80 个频带的对数能量，不保存波形。响度要按整首歌归一化，收完才知道准确的；
  * 波形乘一个系数，对数能量就是加一个数，所以留到取窗口时再加
  */
 class MelRecorder {
@@ -36,8 +36,17 @@ public:
     int64_t samples() const { return samples_; }
     int windowCount() const;
 
-    /** 写出 kMelBands * kWindowMelFrames 个数，按 [频带][帧] 排列；歌曲范围以外当作静音 */
-    void window(int index, float* out) const;
+    /** 从头数，连同后面的上下文都已经收到的窗口有几个 */
+    int completeWindows() const;
+
+    /** 到目前为止的响度，均方根 */
+    double loudness() const;
+
+    /**
+     * 写出 kMelBands * kWindowMelFrames 个数，按 [频带][帧] 排列；歌曲范围以外当作静音
+     * loudness 是整首歌的响度，按它把声音调到模型训练时的大小
+     */
+    void window(int index, double loudness, float* out) const;
 
     /** 释放只有第 index 个窗口以前才用得到的内容 */
     void releaseBefore(int index);

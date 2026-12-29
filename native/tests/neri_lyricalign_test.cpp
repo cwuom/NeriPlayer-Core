@@ -6,6 +6,7 @@
 #include "lyricalign/neri_lyricalign_song.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -124,7 +126,7 @@ bool melMatchesTraining() {
     CHECK(recorder.samples() == 3 * kSampleRate);
     CHECK(recorder.windowCount() == 1);
     std::vector<float> window(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
-    recorder.window(0, window.data());
+    recorder.window(0, recorder.loudness(), window.data());
     for (std::size_t band = 0; band < kGoldenBands.size(); ++band) {
         for (std::size_t frame = 0; frame < kGoldenFrames.size(); ++frame) {
             const float actual = window[kGoldenBands[band] * kWindowMelFrames + kGoldenFrames[frame]];
@@ -146,7 +148,7 @@ bool loudnessDoesNotMatter() {
         recorder.push(scaled.data(), static_cast<int>(scaled.size()));
         recorder.finish();
         windows.emplace_back(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
-        recorder.window(0, windows.back().data());
+        recorder.window(0, recorder.loudness(), windows.back().data());
     }
     for (std::size_t i = 0; i < windows[0].size(); ++i) {
         CHECK(std::fabs(windows[1][i] - windows[0][i]) < 2e-3f && std::fabs(windows[2][i] - windows[0][i]) < 2e-3f);
@@ -167,7 +169,7 @@ bool brokenSamplesAreSilence() {
                 recorder.push(samples.data(), static_cast<int>(samples.size()));
                 recorder.finish();
                 windows.emplace_back(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
-                recorder.window(0, windows.back().data());
+                recorder.window(0, recorder.loudness(), windows.back().data());
             }
             // 坏的样本只影响它旁边的几帧
             const int brokenFrame = kContextMelFrames + static_cast<int>(position * 100 / rate);
@@ -200,7 +202,7 @@ bool silenceStaysFinite() {
     recorder.finish();
     CHECK(recorder.windowCount() == 2);
     std::vector<float> window(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
-    recorder.window(1, window.data());
+    recorder.window(1, recorder.loudness(), window.data());
     for (const float value : window) {
         CHECK(value == window[0] && std::isfinite(value));
     }
@@ -1088,12 +1090,13 @@ bool sessionKeepsTwoListenersApart() {
             // 第二个模型听到的和第一个一模一样
             std::vector<float> mel(mels[window].size());
             CHECK(session.readWindow(window, mel.data()) && mel == mels[window]);
-            CHECK(!session.storeScores(1 - listener, window, output.data(), kSymbols, false));
+            CHECK(session.nextWindow(listener) == window);
             CHECK(!session.storeScores(listener, window + 1, output.data(), kSymbols, false));
             CHECK(!session.storeScores(listener, window - 1, output.data(), kSymbols, false));
             CHECK(session.storeScores(listener, window, output.data(), kSymbols, false));
             CHECK(session.readWindow(window, mel.data()) == (listener == 0));
         }
+        CHECK(session.nextWindow(listener) == kHeardEverything);
     }
     CHECK(session.ready() && !session.readWindow(2, mels[2].data()));
     for (int listener = 0; listener < 2; ++listener) {
@@ -1146,6 +1149,207 @@ bool sessionJoinsWindows(bool voiced) {
         CHECK(!voiced || std::fabs(scores.voicing[frame] - position - 7.0f) < 1e-4f);
     }
     CHECK(voiced == (scores.voicing != nullptr));
+    return true;
+}
+
+constexpr int kProbeSymbols = 3;
+
+/** 每一帧的第二个符号记着 mark，最后看得出每个窗口用的是哪一次的结果 */
+std::vector<float> markedScores(float mark) {
+    std::vector<float> output(static_cast<std::size_t>(kWindowScoreFrames) * kProbeSymbols, 0.0f);
+    for (int frame = 0; frame < kWindowScoreFrames; ++frame) {
+        output[static_cast<std::size_t>(frame) * kProbeSymbols + 1] = mark;
+    }
+    return output;
+}
+
+/** 前 quietSeconds 秒的音量是后面的 level 倍 */
+std::vector<float> songWithIntro(int seconds, int quietSeconds, float level) {
+    std::vector<float> input = noise(kSampleRate * seconds);
+    for (int i = 0; i < kSampleRate * quietSeconds; ++i) {
+        input[i] *= level;
+    }
+    return input;
+}
+
+void pushSeconds(SongSession& session, const std::vector<float>& input, int from, int to) {
+    session.push(input.data() + static_cast<std::size_t>(from) * kSampleRate, (to - from) * kSampleRate);
+}
+
+/** 响度一直差不多时，边送边听和送完再听的输入几乎一样，也不用重听 */
+bool sessionListensWhileAudioArrives() {
+    const std::vector<float> input = songWithIntro(70, 0, 1.0f);
+    SongSession whole(kSampleRate);
+    pushSeconds(whole, input, 0, 70);
+    CHECK(whole.finishAudio(1) == 5);
+
+    SongSession session(kSampleRate);
+    CHECK(!session.listenEarly(0) && session.listenEarly(2) && !session.listenEarly(2));
+    pushSeconds(session, input, 0, 40);
+    CHECK(session.nextWindow(0) == kWaitForAudio);
+    pushSeconds(session, input, 40, 52);
+    std::vector<float> early(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
+    std::vector<float> expected(early.size());
+    const std::vector<float> output = markedScores(1.0f);
+    // 52 秒的声音够听 3 个窗口，后面的上下文也都到了
+    for (int window = 0; window < 3; ++window) {
+        CHECK(session.nextWindow(0) == window && session.readWindow(window, early.data()));
+        CHECK(whole.readWindow(window, expected.data()));
+        for (std::size_t i = 0; i < early.size(); ++i) {
+            CHECK(std::fabs(early[i] - expected[i]) < 0.02f);
+        }
+        CHECK(session.storeScores(0, window, output.data(), kProbeSymbols, false));
+    }
+    CHECK(session.nextWindow(0) == kWaitForAudio && !session.readWindow(3, early.data()));
+    CHECK(!session.storeScores(0, 3, output.data(), kProbeSymbols, false));
+    CHECK(session.nextWindow(1) == 0 && !session.ready());
+    pushSeconds(session, input, 52, 70);
+    CHECK(session.finishAudio(2) == 5 && session.listeners() == 2);
+    for (int listener = 0; listener < 2; ++listener) {
+        for (int window = listener == 0 ? 3 : 0; window < 5; ++window) {
+            CHECK(session.nextWindow(listener) == window && session.readWindow(window, early.data()));
+            CHECK(session.storeScores(listener, window, output.data(), kProbeSymbols, false));
+        }
+        CHECK(session.nextWindow(listener) == kHeardEverything);
+    }
+    CHECK(session.ready() && session.scores(0).frames == 70 * kScoreFramesPerSecond);
+    return true;
+}
+
+/** 前奏很轻、后面很响：先听的窗口响度估错了，要用准确的响度重听，结果以重听的为准 */
+bool sessionListensAgainAfterAQuietIntro() {
+    const std::vector<float> input = songWithIntro(90, 50, 0.05f);
+    SongSession whole(kSampleRate);
+    pushSeconds(whole, input, 0, 90);
+    CHECK(whole.finishAudio(1) == 6);
+
+    SongSession session(kSampleRate);
+    CHECK(session.listenEarly(2));
+    pushSeconds(session, input, 0, 50);
+    std::vector<float> mel(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
+    CHECK(session.nextWindow(0) == 0 && session.readWindow(0, mel.data()));
+    CHECK(session.storeScores(0, 0, markedScores(1.0f).data(), kProbeSymbols, false));
+    // 这一次算到一半时声音送完了，交回来的结果作废，但不算出错
+    CHECK(session.nextWindow(0) == 1 && session.readWindow(1, mel.data()));
+    pushSeconds(session, input, 50, 90);
+    CHECK(session.finishAudio(2) == 6);
+    CHECK(session.storeScores(0, 1, markedScores(1.0f).data(), kProbeSymbols, false));
+    std::vector<float> expected(mel.size());
+    for (int listener = 0; listener < 2; ++listener) {
+        for (int window = 0; window < 6; ++window) {
+            CHECK(!session.ready() && session.nextWindow(listener) == window && session.readWindow(window, mel.data()));
+            CHECK(whole.readWindow(window, expected.data()) && mel == expected);
+            CHECK(session.storeScores(listener, window, markedScores(2.0f).data(), kProbeSymbols, false));
+        }
+    }
+    CHECK(session.ready());
+    const FrameScores scores = session.scores(0);
+    for (int frame = 0; frame < scores.frames; ++frame) {
+        CHECK(std::fabs(scores.at(frame, 1) - scores.at(frame, 0) - 2.0f) <= kScoreStep);
+    }
+    return true;
+}
+
+/** 算到一半时声音送完了，作废的是更早的窗口：手上这个照样收下，再回头重听前面的 */
+bool sessionKeepsAWindowWhenEarlierOnesAreHeardAgain() {
+    const std::vector<float> input = songWithIntro(90, 52, 0.05f);
+    SongSession session(kSampleRate);
+    CHECK(session.listenEarly(1));
+    pushSeconds(session, input, 0, 52);
+    std::vector<float> mel(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
+    for (int window = 0; window < 3; ++window) {
+        CHECK(session.nextWindow(0) == window && session.readWindow(window, mel.data()));
+        CHECK(session.storeScores(0, window, markedScores(1.0f).data(), kProbeSymbols, false));
+    }
+    pushSeconds(session, input, 52, 72);
+    CHECK(session.nextWindow(0) == 3 && session.readWindow(3, mel.data()));
+    pushSeconds(session, input, 72, 90);
+    CHECK(session.finishAudio(1) == 6);
+    CHECK(session.storeScores(0, 3, markedScores(3.0f).data(), kProbeSymbols, false));
+    CHECK(!session.storeScores(0, 3, markedScores(3.0f).data(), kProbeSymbols, false));
+    for (const int window : {0, 1, 2, 4, 5}) {
+        CHECK(!session.ready() && session.nextWindow(0) == window && session.readWindow(window, mel.data()));
+        CHECK(session.storeScores(0, window, markedScores(2.0f).data(), kProbeSymbols, false));
+    }
+    CHECK(session.ready() && session.nextWindow(0) == kHeardEverything);
+    const FrameScores scores = session.scores(0);
+    for (int frame = 0; frame < scores.frames; ++frame) {
+        const float expected = frame / kCoreScoreFrames == 3 ? 3.0f : 2.0f;
+        CHECK(std::fabs(scores.at(frame, 1) - scores.at(frame, 0) - expected) <= kScoreStep);
+    }
+    return true;
+}
+
+/** 一点声音都没有就结束时，等着听的线程也要能停下来 */
+bool sessionEndsWithoutAudio() {
+    SongSession session(kSampleRate);
+    CHECK(session.listenEarly(1) && session.nextWindow(0) == kWaitForAudio);
+    CHECK(session.finishAudio(1) == 0 && session.nextWindow(0) == kHeardEverything && !session.ready());
+    // 结束以后再来的声音不算
+    const std::vector<float> input = noise(kSampleRate);
+    session.push(input.data(), static_cast<int>(input.size()));
+    CHECK(session.finishAudio(1) == 0 && session.nextWindow(0) == kHeardEverything);
+
+    SongSession unsupported(0);
+    CHECK(!unsupported.listenEarly(1) && unsupported.finishAudio(1) == 0);
+    return true;
+}
+
+/** 说过有几个模型以后，送完时再给什么数都以那次为准；一个模型每次给的格式要一样 */
+bool sessionHoldsToWhatWasAgreed() {
+    SongSession session(kSampleRate);
+    const std::vector<float> input = noise(kSampleRate * 20);
+    CHECK(session.listenEarly(2));
+    session.push(input.data(), static_cast<int>(input.size()));
+    CHECK(session.finishAudio(0) == 2 && session.listeners() == 2);
+    const std::vector<float> output(static_cast<std::size_t>(kWindowScoreFrames) * (kProbeSymbols + 1), 0.0f);
+    CHECK(session.storeScores(0, 0, output.data(), kProbeSymbols, true));
+    CHECK(!session.storeScores(0, 1, output.data(), kProbeSymbols, false));
+    CHECK(session.storeScores(0, 1, output.data(), kProbeSymbols, true));
+    for (int window = 0; window < 2; ++window) {
+        CHECK(session.storeScores(1, window, output.data(), kProbeSymbols, false));
+    }
+    CHECK(session.ready() && session.scores(0).voicing != nullptr && session.scores(1).voicing == nullptr);
+    return true;
+}
+
+/** 一条线程送声音，两个模型各用一条线程听，结果和一件一件做的相同 */
+bool sessionServesSeveralThreads() {
+    constexpr int kSeconds = 120;
+    const std::vector<float> input = songWithIntro(kSeconds, 30, 0.2f);
+    SongSession session(kSampleRate);
+    CHECK(session.listenEarly(2));
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> listeners;
+    for (int listener = 0; listener < 2; ++listener) {
+        listeners.emplace_back([&, listener] {
+            std::vector<float> mel(static_cast<std::size_t>(kMelBands) * kWindowMelFrames);
+            const std::vector<float> output = markedScores(1.0f + static_cast<float>(listener));
+            for (int next = session.nextWindow(listener); next != kHeardEverything; next = session.nextWindow(listener)) {
+                if (next == kWaitForAudio) {
+                    std::this_thread::yield();
+                } else if (!session.readWindow(next, mel.data()) || !session.storeScores(listener, next, output.data(), kProbeSymbols, false)) {
+                    failed = true;
+                    return;
+                }
+            }
+        });
+    }
+    for (int second = 0; second < kSeconds; ++second) {
+        pushSeconds(session, input, second, second + 1);
+    }
+    const int windows = session.finishAudio(2);
+    for (std::thread& thread : listeners) {
+        thread.join();
+    }
+    CHECK(windows == 8 && !failed && session.ready());
+    for (int listener = 0; listener < 2; ++listener) {
+        const FrameScores scores = session.scores(listener);
+        CHECK(scores.frames == kSeconds * kScoreFramesPerSecond);
+        for (int frame = 0; frame < scores.frames; ++frame) {
+            CHECK(std::fabs(scores.at(frame, 1) - scores.at(frame, 0) - 1.0f - static_cast<float>(listener)) <= kScoreStep);
+        }
+    }
     return true;
 }
 
@@ -1457,6 +1661,12 @@ int main() {
         {"lineTimeStillCountsWhenWordsAreSettled", lineTimeStillCountsWhenWordsAreSettled},
         {"sessionJoinsWindowsInOrder", sessionJoinsWindowsInOrder},
         {"sessionKeepsTwoListenersApart", sessionKeepsTwoListenersApart},
+        {"sessionListensWhileAudioArrives", sessionListensWhileAudioArrives},
+        {"sessionListensAgainAfterAQuietIntro", sessionListensAgainAfterAQuietIntro},
+        {"sessionKeepsAWindowWhenEarlierOnesAreHeardAgain", sessionKeepsAWindowWhenEarlierOnesAreHeardAgain},
+        {"sessionEndsWithoutAudio", sessionEndsWithoutAudio},
+        {"sessionHoldsToWhatWasAgreed", sessionHoldsToWhatWasAgreed},
+        {"sessionServesSeveralThreads", sessionServesSeveralThreads},
         {"sessionRunsNoWindowWithoutFrames", sessionRunsNoWindowWithoutFrames},
         {"pronunciationsFollowTheLanguage", pronunciationsFollowTheLanguage},
         {"kanjiSplitsByReading", kanjiSplitsByReading},
