@@ -46,7 +46,8 @@ public:
     // 清掉尾音并回到直通，下次启用从淡入开始
     void resetToIdle();
     // 输出与输入字节数相同、零延迟；返回 kStatus* 位组合，未配置时返回 -1
-    int process(const uint8_t* input, uint8_t* output, size_t bytes);
+    // 给出 link 时按它的角色记下或者照用压低的量，帧数超过它的容量时返回 -1
+    int process(const uint8_t* input, uint8_t* output, size_t bytes, LinkedGains* link = nullptr);
     EngineStats takeStats();
 
     bool configured() const {
@@ -67,7 +68,7 @@ private:
     void applyParams();
     void resetStages();
     void snapStages();
-    void runChain(ProcessingSpan span);
+    void runChain(ProcessingSpan span, LinkedGains* link, int offset);
     void applyVocalClarity(int frames);
     bool blockFinite(int frames) const;
     void decode(const uint8_t* input, int frames);

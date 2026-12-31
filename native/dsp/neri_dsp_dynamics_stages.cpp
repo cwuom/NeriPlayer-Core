@@ -116,13 +116,18 @@ bool CompressorStage::active() const {
     return settings_.enabled;
 }
 
-void CompressorStage::process(float* left, float* right, int frames) {
+void CompressorStage::process(float* left, float* right, int frames, GainTap tap) {
     if (!settings_.enabled) {
         return;
     }
     for (int i = 0; i < frames; ++i) {
-        const float level = std::max(std::fabs(left[i]), std::fabs(right[i]));
-        const float gain = core_.gainFor(level);
+        float gain;
+        if (tap.follows()) {
+            gain = tap.gains[i];
+        } else {
+            gain = core_.gainFor(std::max(std::fabs(left[i]), std::fabs(right[i])));
+            if (tap.leads) tap.gains[i] = gain;
+        }
         left[i] *= gain;
         right[i] *= gain;
     }
@@ -293,7 +298,22 @@ void OutputStage::reset() {
     holdRemaining_ = 0;
 }
 
-void OutputStage::process(float* left, float* right, ProcessingSpan span) {
+void OutputStage::follow(float peak) {
+    const float target = peak > ceiling_ ? ceiling_ / peak : 1.0f;
+    if (target < limiterGain_) {
+        limiterGain_ = target;
+        limiterEvents_ += 1;
+        holdRemaining_ = holdSamples_;
+    } else if (target <= limiterGain_ * 1.002f) {
+        holdRemaining_ = holdSamples_;
+    } else if (holdRemaining_ > 0) {
+        --holdRemaining_;
+    } else {
+        limiterGain_ += (target - limiterGain_) * release_;
+    }
+}
+
+void OutputStage::process(float* left, float* right, ProcessingSpan span, GainTap tap) {
     const int frames = span.frames;
     const auto gain = gain_.ramp(span);
     applyGainRamp(left, frames, gain);
@@ -301,18 +321,11 @@ void OutputStage::process(float* left, float* right, ProcessingSpan span) {
     if (limiterEnabled_) {
         float minimumGain = limiterGain_;
         for (int i = 0; i < frames; ++i) {
-            const float peak = std::max(std::fabs(left[i]), std::fabs(right[i]));
-            const float target = peak > ceiling_ ? ceiling_ / peak : 1.0f;
-            if (target < limiterGain_) {
-                limiterGain_ = target;
-                limiterEvents_ += 1;
-                holdRemaining_ = holdSamples_;
-            } else if (target <= limiterGain_ * 1.002f) {
-                holdRemaining_ = holdSamples_;
-            } else if (holdRemaining_ > 0) {
-                --holdRemaining_;
+            if (tap.follows()) {
+                limiterGain_ = tap.gains[i];
             } else {
-                limiterGain_ += (target - limiterGain_) * release_;
+                follow(std::max(std::fabs(left[i]), std::fabs(right[i])));
+                if (tap.leads) tap.gains[i] = limiterGain_;
             }
             minimumGain = std::min(minimumGain, limiterGain_);
             left[i] *= limiterGain_;

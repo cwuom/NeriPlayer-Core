@@ -1,6 +1,7 @@
 #include "dsp/neri_dsp_engine.h"
 #include "dsp/neri_dsp_engine_handles.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -1158,10 +1159,100 @@ bool testReleasedEngineHandlesAreInvalid() {
     return true;
 }
 
+/// 把一首歌拆成三对声道，分别处理后加回去，返回和一起处理相比差了多少分贝
+double splitError(const Params& params, bool linked) {
+    constexpr int kFrames = kSampleRate * 2;
+    constexpr int kParts = 3;
+    std::vector<float> whole(kFrames * 2);
+    std::array<std::vector<float>, kParts> parts;
+    for (auto& part : parts) part.resize(whole.size());
+    for (int i = 0; i < kFrames; ++i) {
+        const double time = static_cast<double>(i) / kSampleRate;
+        const double kick = std::exp(-8.0 * std::fmod(time, 0.5)) * std::sin(2.0 * kPi * 60.0 * time);
+        const double voice = (std::fmod(time, 1.3) < 0.8 ? 0.45 : 0.05) * std::sin(2.0 * kPi * 440.0 * time);
+        const double cymbal = 0.12 * std::sin(2.0 * kPi * 7000.0 * time);
+        const std::array<std::array<double, 2>, kParts> sounds = {{{0.5 * kick, 0.45 * kick}, {0.7 * voice, 0.7 * voice}, {cymbal, -0.6 * cymbal}}};
+        for (size_t part = 0; part < kParts; ++part) {
+            for (size_t channel = 0; channel < 2; ++channel) {
+                const auto at = static_cast<size_t>(i) * 2 + channel;
+                parts[part][at] = static_cast<float>(sounds[part][channel]);
+                whole[at] += parts[part][at];
+            }
+        }
+    }
+    constexpr std::array<int, 4> kCallbacks = {512, 37, 1024, 300};
+    LinkedGains gains;
+    gains.reserve(1024);
+    std::array<Engine, kParts + 1> engines;
+    for (auto& engine : engines) {
+        engine.configure(kSampleRate, 2, kEncodingPcmFloat);
+        engine.setParams(params.data(), kParamCount);
+    }
+    const auto run = [&](Engine& engine, std::vector<float>& samples, int start, int frames) {
+        auto* bytes = reinterpret_cast<uint8_t*>(samples.data() + static_cast<size_t>(start) * 2);
+        return engine.process(bytes, bytes, static_cast<size_t>(frames) * 2 * sizeof(float), linked ? &gains : nullptr) >= 0;
+    };
+    int start = 0;
+    for (size_t turn = 0; start < kFrames; ++turn) {
+        const int frames = std::min(kCallbacks[turn % kCallbacks.size()], kFrames - start);
+        gains.begin(true);
+        if (!run(engines[kParts], whole, start, frames)) return 0.0;
+        gains.begin(false);
+        for (size_t part = 0; part < kParts; ++part) {
+            if (!run(engines[part], parts[part], start, frames)) return 0.0;
+        }
+        start += frames;
+    }
+    double difference = 0.0;
+    double power = 0.0;
+    for (size_t i = 0; i < whole.size(); ++i) {
+        const double sum = parts[0][i] + parts[1][i] + parts[2][i];
+        difference += (sum - whole[i]) * (sum - whole[i]);
+        power += static_cast<double>(whole[i]) * whole[i];
+    }
+    return 10.0 * std::log10(std::max(difference, 1.0e-20) / power);
+}
+
+bool testLinkedEnginesAddUpToTheWholeSong() {
+    Params p = neutralParams();
+    p[kGraphicEqEnabled] = 1.0f;
+    p[kGraphicEqGain0 + 1] = 6.0f;
+    p[kGraphicEqGain0 + 5] = -4.0f;
+    p[kBassGainDb] = 8.0f;
+    p[kTrebleGainDb] = 5.0f;
+    p[kVocalClarityAmount] = 0.6f;
+    p[kStereoWidth] = 1.4f;
+    p[kReverbAmount] = 0.3f;
+    p[kCompressorEnabled] = 1.0f;
+    p[kCompressorRatio] = 6.0f;
+    p[kCompressorMakeupDb] = 9.0f;
+    p[kLimiterEnabled] = 1.0f;
+    const double linked = splitError(p, true);
+    const double separate = splitError(p, false);
+    std::printf("  difference: linked %.1f dB, separate %.1f dB\n", linked, separate);
+    CHECK(linked < -50.0);
+    CHECK(separate > -25.0);
+    return true;
+}
+
+bool testLinkedGainsHaveRoomOrAreRefused() {
+    Engine engine;
+    CHECK(engine.configure(kSampleRate, 2, kEncodingPcmFloat));
+    LinkedGains gains;
+    std::vector<float> samples(256, 0.25f);
+    auto* bytes = reinterpret_cast<uint8_t*>(samples.data());
+    CHECK(engine.process(bytes, bytes, samples.size() * sizeof(float), &gains) == -1);
+    gains.reserve(128);
+    gains.begin(true);
+    CHECK(engine.process(bytes, bytes, samples.size() * sizeof(float), &gains) == Engine::kStatusIdle);
+    CHECK(samples.front() == 0.25f);
+    return true;
+}
+
 } // namespace
 
 int main() {
-    const std::array<std::pair<const char*, std::function<bool()>>, 39> tests = {{
+    const std::array<std::pair<const char*, std::function<bool()>>, 41> tests = {{
         {"released_engine_handles", testReleasedEngineHandlesAreInvalid},
         {"disabled_passthrough", testDisabledEngineIsBitExactPassthrough},
         {"neutral_transparent", testNeutralEnabledChainIsTransparentForFloat},
@@ -1201,6 +1292,8 @@ int main() {
         {"bass_mono_sample_rates", testDynamicBassSupportsMonoAndDifferentSampleRates},
         {"dynamic_bass_low_distortion", testDynamicBassDoesNotDistortLoudLows},
         {"limiter_bass_low_distortion", testLimiterDoesNotModulateWithinBassCycles},
+        {"linked_engines_add_up", testLinkedEnginesAddUpToTheWholeSong},
+        {"linked_gains_room", testLinkedGainsHaveRoomOrAreRefused},
     }};
     int failures = 0;
     for (const auto& [name, test] : tests) {

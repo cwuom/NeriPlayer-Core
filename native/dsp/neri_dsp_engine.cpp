@@ -289,8 +289,21 @@ void Engine::applyVocalClarity(int frames) {
     }
 }
 
-void Engine::runChain(ProcessingSpan span) {
+void LinkedGains::reserve(int frames) {
+    for (auto& gains : gains_) gains.assign(static_cast<size_t>(std::max(frames, 0)), 1.0f);
+}
+
+void LinkedGains::begin(bool leads) {
+    leads_ = leads;
+    if (!leads) return;
+    for (auto& gains : gains_) std::fill(gains.begin(), gains.end(), 1.0f);
+}
+
+void Engine::runChain(ProcessingSpan span, LinkedGains* link, int offset) {
     const int frames = span.frames;
+    const auto tap = [&](LinkedGains::Stage stage) {
+        return link ? GainTap{link->gains_[stage].data() + offset, link->leads_} : GainTap{};
+    };
     float* left = left_.data();
     float* right = right_.data();
     const auto preamp = preamp_.ramp(span);
@@ -322,7 +335,7 @@ void Engine::runChain(ProcessingSpan span) {
     if (trebleBoost) tone_.process(left, right, frames);
     virtualBass_.process(left, right, span);
     if (enhancing) {
-        enhancementLimiter_.apply(left, right, frames);
+        enhancementLimiter_.apply(left, right, frames, tap(LinkedGains::kEnhancement));
     }
     if (!trebleBoost) tone_.process(left, right, frames);
     loudness_.process(left, right, frames);
@@ -334,8 +347,8 @@ void Engine::runChain(ProcessingSpan span) {
     surround_.process(left, right, span);
     reverb_.process(left, right, span);
     speaker_.process(left, right, span);
-    compressor_.process(left, right, frames);
-    output_.process(left, right, span);
+    compressor_.process(left, right, frames, tap(LinkedGains::kCompressor));
+    output_.process(left, right, span, tap(LinkedGains::kLimiter));
 }
 
 bool Engine::blockFinite(int frames) const {
@@ -386,7 +399,7 @@ void Engine::encode(uint8_t* output, int frames, bool ditherAllowed) {
     }
 }
 
-int Engine::process(const uint8_t* input, uint8_t* output, size_t bytes) {
+int Engine::process(const uint8_t* input, uint8_t* output, size_t bytes, LinkedGains* link) {
     if (!configured() || input == nullptr || output == nullptr) {
         return -1;
     }
@@ -395,6 +408,9 @@ int Engine::process(const uint8_t* input, uint8_t* output, size_t bytes) {
         return -1;
     }
     const int totalFrames = static_cast<int>(bytes / stride);
+    if (link != nullptr && totalFrames > link->capacity()) {
+        return -1;
+    }
     if (idle()) {
         if (output != input) {
             std::memmove(output, input, bytes);
@@ -418,7 +434,7 @@ int Engine::process(const uint8_t* input, uint8_t* output, size_t bytes) {
         std::copy(left_.begin(), left_.begin() + frames, dryLeft_.begin());
         std::copy(right_.begin(), right_.begin() + frames, dryRight_.begin());
         const auto blend = mix_.ramp(span);
-        runChain(span);
+        runChain(span, link, offset);
         if (!blockFinite(frames)) {
             resetStages();
             std::copy(dryLeft_.begin(), dryLeft_.begin() + frames, left_.begin());

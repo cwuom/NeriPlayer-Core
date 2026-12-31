@@ -284,25 +284,33 @@ void EnhancementLimiter::capture(const float* left, const float* right, int fram
     std::copy(right, right + capturedFrames_, dryRight_.begin());
 }
 
-void EnhancementLimiter::apply(float* left, float* right, int frames) {
+void EnhancementLimiter::follow(float target) {
+    if (target < gain_) {
+        gain_ = target;
+        holdRemaining_ = holdSamples_;
+    } else if (target <= gain_ * 1.002f) {
+        holdRemaining_ = holdSamples_;
+    } else if (holdRemaining_ > 0) {
+        --holdRemaining_;
+    } else {
+        gain_ += (target - gain_) * release_;
+    }
+}
+
+void EnhancementLimiter::apply(float* left, float* right, int frames, GainTap tap) {
     const int limited = std::min(frames, capturedFrames_);
     for (int i = 0; i < limited; ++i) {
         const auto index = static_cast<size_t>(i);
         const float addedLeft = left[i] - dryLeft_[index];
         const float addedRight = right[i] - dryRight_[index];
-        const float target = std::min(
-            enhancementAllowance(dryLeft_[index], addedLeft),
-            enhancementAllowance(dryRight_[index], addedRight)
-        );
-        if (target < gain_) {
-            gain_ = target;
-            holdRemaining_ = holdSamples_;
-        } else if (target <= gain_ * 1.002f) {
-            holdRemaining_ = holdSamples_;
-        } else if (holdRemaining_ > 0) {
-            --holdRemaining_;
+        if (tap.follows()) {
+            gain_ = tap.gains[i];
         } else {
-            gain_ += (target - gain_) * release_;
+            follow(std::min(
+                enhancementAllowance(dryLeft_[index], addedLeft),
+                enhancementAllowance(dryRight_[index], addedRight)
+            ));
+            if (tap.leads) tap.gains[i] = gain_;
         }
         left[i] = dryLeft_[index] + gain_ * addedLeft;
         right[i] = dryRight_[index] + gain_ * addedRight;
