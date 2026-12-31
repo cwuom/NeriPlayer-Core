@@ -11,6 +11,7 @@ NeriPlayer 各端共用的部分。[NeriPlayer](https://github.com/cwuom/NeriPla
 | [native/dsp](./native/dsp) | 音效引擎：均衡器、响度、压缩、限幅、空间效果、耳机串音、混响，以及模组用的效果链 | 安卓、iOS、桌面 |
 | [native/lyricalign](./native/lyricalign) | 歌词逐字对时：特征、读音、CTC 对齐 | 安卓、iOS、桌面 |
 | [native/vocalsep](./native/vocalsep) | 人声分离的频谱前后处理 | 安卓、iOS、桌面 |
+| [native/spatial](./native/spatial) | 给耳机用的立体声转 5.1：把歌和分离出的人声一起分析，记下每个频段在前方、两侧和正中各有多响，播放时再算出六个声道 | 安卓、iOS |
 | [native/tests](./native/tests) | C++ 部分的测试 | 全部 |
 | [mod/assets/mod](./mod/assets/mod) | 模组运行时脚本、自带模组、新建模组的起点、接口索引和[类型声明](./mod/assets/mod/neri-mod.d.ts) | 安卓、iOS、桌面 |
 | [mod/examples](./mod/examples) | 示例模组，各端会把它们当测试跑 | 全部 |
@@ -47,8 +48,8 @@ git clone --recurse-submodules <客户端仓库>
 git submodule update --init --recursive      # 已经克隆过的仓库
 ```
 
-- **CMake**：`add_subdirectory(<core>/native neri_core)` 提供 `neri_dsp_core`、`neri_vocalsep_core` 和 `neri_lyricalign_core`。不是顶层工程时，测试和 `-Werror` 默认关闭。
-- **其他构建系统**：把 `native/<库>/*.cpp` 按 C++17 编译，头文件目录是 `native`。`vocalsep` 和 `lyricalign` 在调试构建里也要打开优化，否则慢得没法用。
+- **CMake**：`add_subdirectory(<core>/native neri_core)` 提供 `neri_dsp_core`、`neri_vocalsep_core`、`neri_lyricalign_core` 和 `neri_spatial_core`。不是顶层工程时，测试和 `-Werror` 默认关闭。
+- **其他构建系统**：把 `native/<库>/*.cpp` 按 C++17 编译，头文件目录是 `native`。`vocalsep`、`lyricalign` 和 `spatial` 在调试构建里也要打开优化，否则慢得没法用。`lyricalign` 和 `spatial` 要用到 `vocalsep`。
 - **音效参数**：引擎接收一个平铺的浮点数组，下标和长度都在 [neri_dsp_params.h](./native/dsp/neri_dsp_params.h) 里。长度对不上时，桥接层必须拒绝。
 - **模组**：把 `mod/assets` 打进安装包，脚本按 `mod/<文件名>` 读取。客户端没有的能力写进 `boot.absent`，`neri.has()` 就会对它们返回 false。
 

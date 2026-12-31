@@ -22,3 +22,7 @@
 | `fixtures/clock` | `modules/ltwlan/src/test/resources/beatsync` | `src-tauri/crates/neri-lanltw/tests/fixtures` | 相同 |
 
 迁移之前这些文件的作者，按两个仓库的提交记录：[cwuom](https://github.com/cwuom)、INTENTION、[Hunter478-cell](https://github.com/Hunter478-cell)。
+
+## 测量数据
+
+`native/spatial/neri_spatial_ear.inc` 给 104 个频段各存 13 个数：5.1 的每个声道有多少能量到达两只耳朵，以及几个声道在耳边怎样叠加。它们是 2026 年 12 月 31 日从 macOS 上 `AUSpatialMixer` 通用耳形的输出量出来的，取三个头部朝向、左右两侧的平均。文件里没有脉冲响应，也还原不出来。渲染时只用这些数保持歌曲的音色不变。
