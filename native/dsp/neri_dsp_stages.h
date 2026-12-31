@@ -94,35 +94,6 @@ private:
 // 只对增强模块额外加出来的部分做逐样本限量：叠加后会越过上限时收这部分，
 // 原信号不动，输出限幅器就不必把中高频一起压下去。
 // 收量瞬时到位再保持一个低频周期以上，周期内不起伏
-/// 几份引擎各管同一首歌的一对声道时，压低多少由领头的那份决定，其余照做；各压各的会让声道之间的比例变来变去。
-/// 领头的先处理，参数和帧数都要一样
-class LinkedGains {
-public:
-    enum Stage : int { kEnhancement, kCompressor, kLimiter, kStageCount };
-
-    /// 音频线程以外调用一次，之后每次最多处理这么多帧
-    void reserve(int frames);
-    int capacity() const {
-        return static_cast<int>(gains_[kLimiter].size());
-    }
-    void begin(bool leads);
-
-private:
-    friend class Engine;
-    std::array<std::vector<float>, kStageCount> gains_;
-    bool leads_ = false;
-};
-
-/// 一段处理里用到的那一截。空的表示自己量、自己压
-struct GainTap {
-    float* gains = nullptr;
-    bool leads = false;
-
-    bool follows() const {
-        return gains != nullptr && !leads;
-    }
-};
-
 class EnhancementLimiter {
 public:
     static constexpr int kMaxFrames = 128;
@@ -130,11 +101,9 @@ public:
     void configure(const StageContext& context);
     void reset();
     void capture(const float* left, const float* right, int frames);
-    void apply(float* left, float* right, int frames, GainTap tap = {});
+    void apply(float* left, float* right, int frames);
 
 private:
-    void follow(float target);
-
     float gain_ = 1.0f;
     float release_ = 1.0f;
     int holdSamples_ = 0;
@@ -374,7 +343,7 @@ public:
     void setTargets(const CompressorSettings& settings);
     void reset();
     bool active() const;
-    void process(float* left, float* right, int frames, GainTap tap = {});
+    void process(float* left, float* right, int frames);
     float reductionDb() const {
         return core_.lastReductionDb();
     }
@@ -433,13 +402,11 @@ public:
     void setTargets(float outputGainDb, bool limiterEnabled, float ceilingDb, float releaseMs);
     void snapToTargets();
     void reset();
-    void process(float* left, float* right, ProcessingSpan span, GainTap tap = {});
+    void process(float* left, float* right, ProcessingSpan span);
     float takeMaxReductionDb();
     int64_t takeLimiterEvents();
 
 private:
-    void follow(float peak);
-
     StageContext context_;
     SmoothedValue gain_;
     bool limiterEnabled_ = true;
