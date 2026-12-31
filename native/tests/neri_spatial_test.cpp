@@ -444,6 +444,36 @@ bool testAnotherRecordingPlaysUntouched() {
     return true;
 }
 
+bool testAnotherRecordingIsGivenUpAfterAWhile() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 20);
+    const Stereo voice = middleVoice(frames, rate);
+    const Stereo mix = add(voice, wideBacking(frames, rate));
+    const auto map = mapOf(mix, voice);
+    const Stereo other = add(middleVoice(frames, rate, 500.0), wideBacking(frames, rate, 991));
+    SpatialRenderer renderer(map, rate, 1024);
+    const auto feed = [&](const Stereo& song, double from, double to) {
+        std::vector<float> sink(1024 * SpatialRenderer::kChannels);
+        for (auto at = static_cast<size_t>(from * rate); at + 1024 <= static_cast<size_t>(to * rate); at += 1024) {
+            for (int done = 0; done < 1024;) {
+                done += renderer.push(song[0].data() + at + done, song[1].data() + at + done, 1024 - done);
+                while (renderer.pull(sink.data(), 1024) > 0) {
+                }
+            }
+        }
+    };
+    renderer.start(0.0);
+    feed(other, 0.0, 8.0);
+    CHECK(renderer.fits());
+    feed(other, 8.0, 19.0);
+    CHECK(!renderer.fits());
+
+    SpatialRenderer right(map, rate, 1024);
+    renderAll(right, mix);
+    CHECK(right.fits());
+    return true;
+}
+
 bool testStartsInTheMiddle() {
     const double rate = 48000.0;
     const auto frames = static_cast<size_t>(rate * 6);
@@ -514,6 +544,7 @@ int main() {
         {"loud song never clips", testLoudSongNeverClips},
         {"finds the time shift", testFindsTheTimeShift},
         {"another recording plays untouched", testAnotherRecordingPlaysUntouched},
+        {"another recording is given up after a while", testAnotherRecordingIsGivenUpAfterAWhile},
         {"starts in the middle", testStartsInTheMiddle},
         {"rendering does not allocate", testRenderingDoesNotAllocate},
     };

@@ -308,6 +308,7 @@ void SpatialRenderer::block() {
     const double scale = 1.0 / (static_cast<double>(size_) * size_);
     if (middle >= 0.0 && !finished_) {
         alignment_.add(*map_, at, static_cast<float>(10.0 * std::log10(power * scale + 1e-20)));
+        strayed_ = alignment_.matches() ? 0 : strayed_ + 1;
     }
     shift_ += std::clamp(alignment_.shift() - shift_, -0.05, 0.05);
     shape(at + shift_);

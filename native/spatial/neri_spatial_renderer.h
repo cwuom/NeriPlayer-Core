@@ -87,6 +87,12 @@ public:
     int pull(float* out, int count);
 
     const SpatialAlignment& alignment() const { return alignment_; }
+    /**
+     * 连着约 10 秒都对不上时为 false：放的多半是另一份录音，应该换回原来的双声道
+     *
+     * 对不上时这里只放前面两个声道，但系统仍按 5.1 渲染，听起来和直接放立体声不一样
+     */
+    bool fits() const { return strayed_ < kStrayLimit; }
     /** 限幅器收得最多的一次，1 表示从没收过 */
     float lowestGain() const { return lowestGain_; }
 
@@ -95,6 +101,8 @@ private:
         int low, high;
         float weight;
     };
+    /** 一格 1024/44100 秒，430 格约 10 秒。中间短暂对不上的会自己恢复，不算 */
+    static constexpr int kStrayLimit = 430;
     /** finish 要补多少静音，才能把已经收下的都推出来 */
     int tail() const { return size_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 1); }
     void block();
@@ -126,6 +134,7 @@ private:
     std::array<std::vector<float>, 5> mixed_;
     std::vector<float> peaks_;
     int ready_ = 0;
+    int strayed_ = 0;
 
     std::vector<float> queue_;
     int queued_ = 0;
