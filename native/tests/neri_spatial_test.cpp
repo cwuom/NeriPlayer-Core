@@ -275,6 +275,42 @@ bool testLatencyIsEnough() {
     return true;
 }
 
+/** 播放端一直不取，也不能丢掉已经收下的声音 */
+bool testNothingIsLostWhenTheOutputWaits() {
+    const auto frames = static_cast<size_t>(44100 * 3);
+    const Stereo voice = middleVoice(frames, 44100.0);
+    const auto map = mapOf(voice, voice);
+    CHECK(map != nullptr);
+    SpatialRenderer renderer(map, 44100.0, 512);
+    int taken = 0;
+    for (int part = -1; part != 0; taken += std::max(0, part)) {
+        part = renderer.push(&voice[0][static_cast<size_t>(taken)], &voice[1][static_cast<size_t>(taken)], 512);
+    }
+    CHECK(taken > renderer.latency());
+    renderer.finish();
+    CHECK(renderer.available() == taken);
+    std::vector<float> out(static_cast<size_t>(taken) * SpatialRenderer::kChannels);
+    CHECK(renderer.pull(out.data(), taken) == taken);
+    // 环形队列要是被写过头，前面的声音会被后面的盖掉
+    SpatialRenderer steady(map, 44100.0, 512);
+    std::vector<float> expected;
+    std::vector<float> block(512 * SpatialRenderer::kChannels);
+    const auto drain = [&] {
+        for (int got = renderer.kChannels; got > 0;) {
+            got = steady.pull(block.data(), 512);
+            expected.insert(expected.end(), block.begin(), block.begin() + got * SpatialRenderer::kChannels);
+        }
+    };
+    for (int at = 0; at < taken;) {
+        at += steady.push(&voice[0][static_cast<size_t>(at)], &voice[1][static_cast<size_t>(at)], std::min(512, taken - at));
+        drain();
+    }
+    steady.finish();
+    drain();
+    CHECK(expected == out);
+    return true;
+}
+
 bool testVoiceGoesToTheCentreAndBackingAround() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 6);
@@ -472,6 +508,7 @@ int main() {
         {"untouched sound keeps its timing", testUntouchedSoundKeepsItsTiming},
         {"latency is enough", testLatencyIsEnough},
         {"voice goes to the centre and backing around", testVoiceGoesToTheCentreAndBackingAround},
+        {"nothing is lost when the output waits", testNothingIsLostWhenTheOutputWaits},
         {"analysis does not depend on the rate", testAnalysisDoesNotDependOnTheRate},
         {"odd inputs stay harmless", testOddInputsStayHarmless},
         {"loud song never clips", testLoudSongNeverClips},

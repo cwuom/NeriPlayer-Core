@@ -95,6 +95,8 @@ private:
         int low, high;
         float weight;
     };
+    /** finish 要补多少静音，才能把已经收下的都推出来 */
+    int tail() const { return size_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 1); }
     void block();
     void shape(double at);
     void spread(const std::vector<Spread>& table, const float* bands, std::vector<float>& bins) const;

@@ -180,7 +180,8 @@ int SpatialRenderer::push(const float* left, const float* right, int count) {
     int taken = 0;
     while (taken < count) {
         const int room = static_cast<int>(queue_.size()) / kChannels - queued_;
-        if (filled_ + (count - taken) >= size_ && room < 2 * hop_) {
+        // 总给结尾留着位置：finish 一次会放进来一个窗口多一点，那时调用方不一定来得及取
+        if (filled_ + (count - taken) >= size_ && room < tail() + 2 * hop_) {
             break;
         }
         const int part = std::min(count - taken, size_ - filled_);
@@ -203,7 +204,7 @@ void SpatialRenderer::finish() {
     const int64_t total = pushed_;
     finished_ = true;
     // 尾巴一共要补一个窗口再加限幅器往前看的那一点
-    int rest = size_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 1);
+    int rest = tail();
     while (rest > 0) {
         const int part = std::min(rest, size_ - filled_);
         for (int channel = 0; channel < 2; ++channel) {
