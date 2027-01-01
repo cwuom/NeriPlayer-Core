@@ -107,7 +107,7 @@ private:
     int tail() const { return size_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 1); }
     void block();
     void shape(double at);
-    void spread(const std::vector<Spread>& table, const float* bands, std::vector<float>& bins) const;
+    void spread(const std::vector<Spread>& table, const float* bands, std::vector<float>& bins, size_t from = 0) const;
     void emit();
 
     std::shared_ptr<const SpatialMap> map_;
@@ -121,6 +121,8 @@ private:
     std::vector<int> bands_;
     std::vector<float> window_;
     std::vector<Spread> centreSpread_, sideSpread_, toneSpread_;
+    /** 前面这么多个频点是低音，不分给中置和环绕 */
+    size_t bassBins_ = 0;
     std::array<float, kGroups> neutral_{};
 
     std::array<std::vector<float>, 2> input_;

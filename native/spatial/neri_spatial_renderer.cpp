@@ -124,6 +124,9 @@ SpatialRenderer::SpatialRenderer(std::shared_ptr<const SpatialMap> map, double s
     centreSpread_ = between(kHighBands, [](int band) { return fineCentre(band + kLowBands); });
     sideSpread_ = between(kSideGroups, [](int group) { return groupCentre(group + kLowGroups); });
     toneSpread_ = between(kGroups, [](int group) { return groupCentre(group); });
+    while (bassBins_ < static_cast<size_t>(bins) && static_cast<double>(bassBins_) * sampleRate / size_ < fineEdges()[kLowBands]) {
+        ++bassBins_;
+    }
     for (int group = 0; group < kGroups; ++group) {
         neutral_[group] = gainOf(frontTone(group));
     }
@@ -233,8 +236,9 @@ int SpatialRenderer::pull(float* out, int count) {
     return part;
 }
 
-void SpatialRenderer::spread(const std::vector<Spread>& table, const float* bands, std::vector<float>& bins) const {
-    for (size_t bin = 0; bin < bins.size(); ++bin) {
+void SpatialRenderer::spread(const std::vector<Spread>& table, const float* bands, std::vector<float>& bins, size_t from) const {
+    std::fill_n(bins.begin(), from, 0.0f);
+    for (size_t bin = from; bin < bins.size(); ++bin) {
         const Spread& at = table[bin];
         bins[bin] = bands[at.low] + (bands[at.high] - bands[at.low]) * at.weight;
     }
@@ -257,7 +261,8 @@ void SpatialRenderer::shape(double at) {
         const float to = map_->centre(high)[band];
         centre[band] = (from + (to - from) * part) * trust_ / (kGainLevels - 1);
     }
-    spread(centreSpread_, centre.data(), centreGain_);
+    // 分析时低音一点也不分出去，音色也是照这个补的
+    spread(centreSpread_, centre.data(), centreGain_, bassBins_);
 
     // 环绕和音色每两格一次，一次的时间算在两格正中
     const double half = std::clamp((at - 0.5) / 2.0, 0.0, static_cast<double>(map_->halves() - 1));
@@ -271,7 +276,7 @@ void SpatialRenderer::shape(double at) {
             const float to = map_->side(second, channel)[group];
             side[group] = (from + (to - from) * weight) * trust_ * kSideScale / (kGainLevels - 1);
         }
-        spread(sideSpread_, side.data(), sideGain_[channel]);
+        spread(sideSpread_, side.data(), sideGain_[channel], bassBins_);
     }
     for (int which = 0; which < 2; ++which) {
         std::array<float, kGroups> tone{};

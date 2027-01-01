@@ -63,7 +63,7 @@ private:
     bool started_ = false;
 };
 
-/** 数据断在半路时后面都当 0 读，读到头以后 overrun() 为 true */
+/** 数据断在半路时后面都当 0 读，读过头以后 overrun() 为 true */
 class RangeDecoder {
 public:
     RangeDecoder(const uint8_t* data, size_t size) : data_(data), size_(size) {
@@ -91,7 +91,9 @@ public:
         return value;
     }
 
-    bool overrun() const { return at_ > size_ + 4; }
+    bool overrun() const { return at_ > size_; }
+    /** 编码和解码每一步进出的字节一样多，个数对得上时正好读完，也没有剩下的数 */
+    bool finished() const { return at_ == size_ && code_ == 0; }
 
 private:
     uint32_t next() {

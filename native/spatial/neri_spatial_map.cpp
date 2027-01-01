@@ -145,7 +145,8 @@ std::shared_ptr<const SpatialMap> SpatialMap::decode(const uint8_t* data, size_t
             map->tone_.insert(map->tone_.end(), now.tone[part].begin(), now.tone[part].end());
         }
     }
-    return map;
+    // 校验和只管后面的内容，格数坏了要靠这里认出来
+    return coder.finished() ? map : nullptr;
 }
 
 } // namespace neri::spatial

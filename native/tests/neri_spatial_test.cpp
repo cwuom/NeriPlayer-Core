@@ -160,6 +160,7 @@ bool testCoderRoundTrip() {
         CHECK(model.decode(coder, contexts[i]) == symbols[i]);
     }
     CHECK(!coder.overrun());
+    CHECK(coder.finished());
     return true;
 }
 
@@ -222,6 +223,59 @@ bool testDamagedMapIsRefused() {
         bad[at] ^= 0x10;
         CHECK(SpatialMap::decode(bad.data(), bad.size()) == nullptr);
     }
+    return true;
+}
+
+/** 格数不在校验和里，改大改小都要认出来。结尾是静音时多一格少一格内容完全一样，那不算坏 */
+bool testWrongLengthIsRefused() {
+    for (const bool quiet : {false, true}) {
+        Random random(4);
+        MapWriter writer;
+        for (int i = 0; i < 2000; ++i) {
+            writer.add(quiet ? MapFrame{} : randomFrame(random));
+        }
+        const auto good = writer.finish();
+        CHECK(SpatialMap::decode(good.data(), good.size()) != nullptr);
+        for (uint32_t frames = 1; frames < 4096; frames += frames < 1990 || frames > 2010 ? 13 : 1) {
+            auto bad = good;
+            bad[8] = static_cast<uint8_t>(frames);
+            bad[9] = static_cast<uint8_t>(frames >> 8);
+            const bool accepted = SpatialMap::decode(bad.data(), bad.size()) != nullptr;
+            CHECK(frames == 2000 ? accepted : !accepted || (quiet && (frames == 1999 || frames == 2001)));
+        }
+    }
+    return true;
+}
+
+/** 分析时认定低音不分出去，音色也是照这个补的，放的时候也不能分 */
+bool testBassStaysInFront() {
+    const double rate = 48000.0;
+    MapWriter writer;
+    MapFrame frame;
+    for (int part = 0; part < 2; ++part) {
+        frame.tone[part].fill(kToneZero);
+        frame.side[part].fill(kGainLevels - 1);
+    }
+    frame.centre.fill((kGainLevels - 1) / 2);
+    for (int i = 0; i < 100; ++i) {
+        writer.add(frame);
+    }
+    const auto data = writer.finish();
+    const auto map = SpatialMap::decode(data.data(), data.size());
+    const auto heard = [&](double hz) {
+        Stereo in = silence(static_cast<size_t>(rate * 2));
+        for (size_t i = 0; i < in[0].size(); ++i) {
+            in[0][i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * hz * static_cast<double>(i) / rate));
+        }
+        SpatialRenderer renderer(map, rate, 1024);
+        const auto out = renderAll(renderer, in);
+        const size_t from = 9600;
+        return (power(out, 2, from) + power(out, 4, from) + power(out, 5, from)) / power(out, 0, from);
+    };
+    for (const double hz : {40.0, 100.0, 150.0}) {
+        CHECK(heard(hz) < 1e-4);
+    }
+    CHECK(heard(300.0) > 0.1);
     return true;
 }
 
@@ -535,6 +589,8 @@ int main() {
         {"coder round trip", testCoderRoundTrip},
         {"map round trip", testMapRoundTrip},
         {"damaged map is refused", testDamagedMapIsRefused},
+        {"wrong length is refused", testWrongLengthIsRefused},
+        {"bass stays in front", testBassStaysInFront},
         {"untouched sound keeps its timing", testUntouchedSoundKeepsItsTiming},
         {"latency is enough", testLatencyIsEnough},
         {"voice goes to the centre and backing around", testVoiceGoesToTheCentreAndBackingAround},
