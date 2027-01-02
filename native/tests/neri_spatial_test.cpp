@@ -134,12 +134,7 @@ std::unique_ptr<SpatialSong> listen(const Stereo& mix, double rate, int step = 5
     return song;
 }
 
-/** 没说人声和伴奏怎么平衡的，就是不用动 */
-std::shared_ptr<const SpatialMap> decode(Scene scene) {
-    if (scene.balance.empty()) {
-        scene.balance.assign(scene.middle.size(), kBalanceMiddle);
-        scene.voice.assign(scene.middle.size(), 0);
-    }
+std::shared_ptr<const SpatialMap> decode(const Scene& scene) {
     const auto data = scene.encode();
     return SpatialMap::decode(data.data(), data.size());
 }
@@ -153,8 +148,7 @@ Scene sceneOf(const SpatialSong& song, const std::vector<float>& shares) {
 /** 只留下摆在哪里；该不该拆、按歌校准多少另外测 */
 Scene onlyPlaces(Scene scene) {
     scene.recipe.plain = false;
-    scene.recipe.low = scene.recipe.high = 0.0f;
-    std::fill(scene.balance.begin(), scene.balance.end(), static_cast<uint8_t>(kBalanceMiddle));
+    scene.recipe.low = scene.recipe.high = scene.recipe.lift = 0.0f;
     return scene;
 }
 
@@ -237,6 +231,8 @@ Scene randomScene(Random& random, int cells) {
     scene.recipe.openFront = static_cast<float>(random.next() % 70u) * 0.05f;
     scene.recipe.openAround = static_cast<float>(random.next() % 140u) * 0.05f;
     scene.recipe.room = static_cast<float>(random.next() % 160u) * -0.25f;
+    scene.recipe.lift = (static_cast<float>(random.next() % 121u) - 60.0f) * 0.1f;
+    scene.recipe.sung = static_cast<float>(random.next() % 256u) / 255.0f;
     scene.recipe.plain = random.next() % 2u == 0;
     scene.recipe.low = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
     scene.recipe.high = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
@@ -258,10 +254,6 @@ Scene randomScene(Random& random, int cells) {
     for (int i = 0; i < cells * kFramesPerCell; ++i) {
         scene.loud.push_back(static_cast<uint8_t>(random.next() % 64u));
     }
-    for (int cell = 0; cell < cells; ++cell) {
-        scene.balance.push_back(static_cast<uint8_t>(random.next() % 64u));
-        scene.voice.push_back(static_cast<uint8_t>(random.next() % kVoiceLevels));
-    }
     return scene;
 }
 
@@ -278,6 +270,8 @@ bool testMapRoundTrip() {
     CHECK(std::fabs(map->recipe().low - scene.recipe.low) < 0.06f);
     CHECK(std::fabs(map->recipe().high - scene.recipe.high) < 0.06f);
     CHECK(std::fabs(map->recipe().room - scene.recipe.room) < 0.001f);
+    CHECK(std::fabs(map->recipe().lift - scene.recipe.lift) < 0.001f);
+    CHECK(std::fabs(map->recipe().sung - scene.recipe.sung) < 0.001f);
     CHECK(std::fabs(map->recipe().near - scene.recipe.near) < 0.003f);
     for (int place = 0; place < kPlaces; ++place) {
         for (int group = 0; group < kGroups; ++group) {
@@ -288,8 +282,6 @@ bool testMapRoundTrip() {
     }
     constexpr float kTop = kShareLevels - 1;
     for (int cell = 0; cell < map->cells(); ++cell) {
-        CHECK(map->balance(cell) == (static_cast<float>(scene.balance[cell]) - kBalanceMiddle) * kBalanceStep);
-        CHECK(map->voice(cell) == static_cast<float>(scene.voice[cell]) / (kVoiceLevels - 1));
         for (int band = 0; band < kFineBands; ++band) {
             const auto middle = static_cast<float>(scene.middle[cell][band]) / kTop;
             CHECK(map->middle(cell, band) == middle);
@@ -331,8 +323,6 @@ bool testWrongLengthIsRefused() {
             scene.around.assign(2000, {});
             scene.behind.assign(2000, {});
             scene.loud.assign(4000, 0);
-            scene.balance.assign(2000, 0);
-            scene.voice.assign(2000, 0);
         }
         const auto good = scene.encode();
         CHECK(SpatialMap::decode(good.data(), good.size()) != nullptr);
@@ -734,20 +724,18 @@ bool testVoiceAndBackingAreBalanced() {
     const auto mixOf = [](float voice) { return Mix{voice, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f - voice}; };
     const auto balanceFor = [&](float voice) {
         const Scene scene = sceneOf(*song, evenShares(*song, mixOf(voice)));
-        const auto [least, most] = std::minmax_element(scene.balance.begin(), scene.balance.end());
-        // 整首一样的占比，从头到尾也是一样的平衡
-        return *most - *least <= 1 ? static_cast<float>(*most - kBalanceMiddle) * kBalanceStep : 99.0f;
+        return std::fabs(scene.recipe.sung - voice) < 0.01f ? scene.recipe.lift : 99.0f;
     };
     CHECK(balanceFor(0.0f) == 0.0f);
     CHECK(balanceFor(0.05f) == 0.0f);
     CHECK(balanceFor(0.12f) == 6.0f);
     CHECK(std::fabs(balanceFor(0.4f) - 3.76f) < 0.2f);
     // 正好比伴奏大 2 dB 的不动
-    CHECK(balanceFor(0.613f) == 0.0f);
+    CHECK(std::fabs(balanceFor(0.613f)) < 0.05f);
     CHECK(std::fabs(balanceFor(0.8f) + 4.0f) < 0.2f);
     CHECK(balanceFor(0.97f) == -6.0f);
 
-    // 前半首伴奏厚，后半首薄：跟着走，但每一步都很小；没唱的尾巴慢慢回到整首的平均
+    // 伴奏一段厚一段薄、后面没有人唱：还是一个值，只看有人唱的地方
     std::vector<float> shares = evenShares(*song, mixOf(0.3f));
     const size_t third = shares.size() / 3 / (kStems * kFineBands) * (kStems * kFineBands);
     const std::vector<float> thin = evenShares(*song, mixOf(0.7f));
@@ -755,15 +743,57 @@ bool testVoiceAndBackingAreBalanced() {
     std::copy(thin.begin() + static_cast<ptrdiff_t>(third), thin.begin() + static_cast<ptrdiff_t>(2 * third), shares.begin() + static_cast<ptrdiff_t>(third));
     std::copy(none.begin() + static_cast<ptrdiff_t>(2 * third), none.end(), shares.begin() + static_cast<ptrdiff_t>(2 * third));
     const Scene scene = sceneOf(*song, shares);
-    const size_t cells = scene.balance.size();
-    const auto at = [&](double part) { return (static_cast<float>(scene.balance[static_cast<size_t>(part * static_cast<double>(cells))]) - kBalanceMiddle) * kBalanceStep; };
-    CHECK(at(0.15) > at(0.5) + 3.5f);
-    CHECK(at(0.9) < at(0.15) && at(0.9) > at(0.5));
-    for (size_t cell = 1; cell < cells; ++cell) {
-        CHECK(std::abs(scene.balance[cell] - scene.balance[cell - 1]) <= 2);
+    CHECK(std::fabs(scene.recipe.lift - 2.0f) < 0.3f);
+    CHECK(std::fabs(scene.recipe.sung - 1.0f / 3.0f) < 0.03f);
+    return true;
+}
+
+/** 唱着唱着停下来，伴奏不能跟着变响；人声和伴奏加多少从头到尾都一样 */
+bool testBalanceIsTheSameAllSongLong() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 12);
+    Stereo in = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        const double t = 2.0 * kPi * static_cast<double>(i) / rate;
+        const double voice = i / static_cast<size_t>(rate * 2) % 2 == 0 ? 0.15 * std::sin(1000.0 * t) : 0.0;
+        in[0][i] = in[1][i] = static_cast<float>(voice + 0.15 * std::sin(3000.0 * t));
     }
-    CHECK(scene.voice[static_cast<size_t>(0.15 * static_cast<double>(cells))] == std::lround(0.3 * (kVoiceLevels - 1)));
-    CHECK(scene.voice[static_cast<size_t>(0.9 * static_cast<double>(cells))] == 0);
+    Scene scene;
+    // 响度要对得上，不然放几秒就会当成另一份录音
+    const auto song = listen(in, rate);
+    scene.loud = sceneOf(*song, evenShares(*song, kOnlyOther)).loud;
+    const size_t cells = scene.loud.size() / kFramesPerCell;
+    scene.middle.assign(cells, {});
+    scene.around.assign(cells, {});
+    scene.behind.assign(cells, {});
+    for (size_t cell = 0; cell < cells; ++cell) {
+        for (int band = 0; band < kFineBands; ++band) {
+            scene.middle[cell][static_cast<size_t>(band)] = fineCentre(band) < 1800.0 ? kShareLevels - 1 : 0;
+        }
+    }
+    scene.recipe.lift = 4.0f;
+    scene.recipe.sung = 0.3f;
+    for (const float voice : {0.0f, 3.0f, -6.0f}) {
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kOwn);
+        Taste taste;
+        taste.way = Taste::Way::kPlaced;
+        taste.voice = voice;
+        taste.room = taste.open = taste.tone = 0.0f;
+        renderer.season(taste);
+        renderer.start(0.0);
+        const auto out = renderAll(renderer, in);
+        std::array<double, 5> backing{};
+        for (size_t part = 0; part < backing.size(); ++part) {
+            std::complex<double> sum = 0.0;
+            for (size_t i = 0; i < 44100; ++i) {
+                const size_t at = static_cast<size_t>(rate * (0.5 + 2.0 * static_cast<double>(part))) + i;
+                sum += static_cast<double>(out[at * 2]) * std::polar(1.0, -2.0 * kPi * 3000.0 * static_cast<double>(at) / rate);
+            }
+            backing[part] = 10.0 * std::log10(std::norm(sum));
+        }
+        const auto [least, most] = std::minmax_element(backing.begin(), backing.end());
+        CHECK(*most - *least < 0.05);
+    }
     return true;
 }
 
@@ -788,9 +818,9 @@ bool testBalanceKeepsTheLoudness() {
     scene.around.assign(cells, {});
     scene.behind.assign(cells, {});
     scene.loud.assign(cells * kFramesPerCell, 0);
-    scene.voice.assign(cells, static_cast<uint8_t>(std::lround(0.5 * (kVoiceLevels - 1))));
+    scene.recipe.sung = 0.5f;
     const auto heard = [&](float stored, bool calibrate, float voice, Taste::Way way = Taste::Way::kPlaced) {
-        scene.balance.assign(cells, static_cast<uint8_t>(kBalanceMiddle + stored / kBalanceStep));
+        scene.recipe.lift = stored;
         SpatialRenderer renderer(decode(scene), rate, 1024, Room::kOwn);
         Taste taste;
         taste.way = way;
@@ -967,7 +997,7 @@ bool testFaintBackingIsNotBlownUp() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 4);
     Scene scene = onlyPlaces(sceneOf(*listen(wideBacking(frames, rate), rate), evenShares(*listen(wideBacking(frames, rate), rate), kOnlyOther)));
-    scene.voice.assign(scene.voice.size(), kVoiceLevels - 1);
+    scene.recipe.sung = 1.0f;
     const auto loud = [&](float voice) {
         SpatialRenderer renderer(decode(scene), rate, 1024, Room::kFromSystem);
         Taste taste;
@@ -1798,8 +1828,6 @@ bool testLengthLimitIsShared() {
         scene.around.assign(static_cast<size_t>(cells), {});
         scene.behind.assign(static_cast<size_t>(cells), {});
         scene.loud.assign(static_cast<size_t>(cells) * kFramesPerCell, 0);
-        scene.balance.assign(static_cast<size_t>(cells), kBalanceMiddle);
-        scene.voice.assign(static_cast<size_t>(cells), 0);
         const auto data = scene.encode();
         CHECK(data.empty() == (cells > kMaxCells));
         CHECK(data.empty() || SpatialMap::decode(data.data(), data.size()) != nullptr);
@@ -1984,6 +2012,7 @@ int main(int argc, char** argv) {
         {"sounds reach the ears like real speakers", testSoundsReachTheEarsLikeRealSpeakers},
         {"voice and backing are balanced", testVoiceAndBackingAreBalanced},
         {"balance keeps the loudness", testBalanceKeepsTheLoudness},
+        {"balance is the same all song long", testBalanceIsTheSameAllSongLong},
         {"odd tone is pulled back", testOddToneIsPulledBack},
         {"wide songs keep some of the recording", testWideSongsKeepSomeOfTheRecording},
         {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},

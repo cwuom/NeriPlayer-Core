@@ -11,7 +11,7 @@
 namespace neri::spatial {
 
 /** 摆法的算法或者存法改了就加一，以前存的不再使用 */
-constexpr uint32_t kAlgorithmRevision = 4;
+constexpr uint32_t kAlgorithmRevision = 5;
 
 /** 声音摆在三处：人声和贝斯在正中，鼓在前面两侧，其余乐器在四周 */
 enum Place : int { kMiddle, kFront, kAround, kPlaces };
@@ -39,6 +39,12 @@ struct Recipe {
     /** 按这首歌校准：低音、高音各加多少 dB */
     float low = 0.0f;
     float high = 0.0f;
+    /**
+     * 人声相对伴奏加多少 dB，两边就平衡。整首歌只有一个值：一段一段地调，听着会忽大忽小
+     */
+    float lift = 0.0f;
+    /** 整首歌里人声占多少响度，0 到 1；抬人声、压伴奏时靠它保持整首一样响 */
+    float sung = 0.0f;
     /** 其余两处有多少照原曲直接送两只耳朵，0 到 1。本来就宽的歌全都换位置，反而没有原曲开阔 */
     float near = 0.0f;
     /** 自动时左右原样铺开：乐器本来就宽，拆开再摆没有好处，或者几乎没有乐器可摆 */
@@ -58,17 +64,10 @@ struct PlaceSound {
 };
 using PlaceSounds = std::array<std::array<PlaceSound, kGroups>, kPlaces>;
 
-/** 人声和伴奏的平衡，按一格一格存。中间的 0 dB 在第 32 级 */
-constexpr float kBalanceStep = 0.25f;
-constexpr int kBalanceMiddle = 32;
-constexpr int kVoiceLevels = 64;
-
 /** 分析的结果，还没有编码 */
 struct Scene {
     Recipe recipe;
     PlaceSounds sounds{};
-    /** 每格：人声相对伴奏要加多少 dB 才平衡；人声占这一刻响度的多少 */
-    std::vector<uint8_t> balance, voice;
     /** [格][频段]：正中占多少；剩下的里面四周占多少。都是 0 到 kShareLevels − 1 */
     std::vector<std::array<uint8_t, kFineBands>> middle, around;
     /** [格][频段]：四周的那一份有几成在身后，按平方存，小的地方更细 */
@@ -101,10 +100,6 @@ public:
         const float level = static_cast<float>(scene_.behind[static_cast<size_t>(cell)][band]) / (kShareLevels - 1);
         return kMostBehind * level * level;
     }
-    /** 人声相对伴奏加这么多 dB，两边就平衡 */
-    float balance(int cell) const { return static_cast<float>(scene_.balance[static_cast<size_t>(cell)] - kBalanceMiddle) * kBalanceStep; }
-    /** 人声占这一刻响度的多少，0 到 1；抬人声、压伴奏时靠它保持总响度不变 */
-    float voice(int cell) const { return static_cast<float>(scene_.voice[static_cast<size_t>(cell)]) / (kVoiceLevels - 1); }
     /** 这一格原曲有多响，单位 dB */
     float loudness(int frame) const { return static_cast<float>(scene_.loud[static_cast<size_t>(frame)]) * kLoudStep + kLoudFloor; }
 

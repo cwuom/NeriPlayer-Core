@@ -617,8 +617,9 @@ void SpatialRenderer::shapePlaces(double at) {
     const int high = std::min(low + 1, map_->cells() - 1);
     const auto part = static_cast<float>(position - low);
     const auto now = [&](auto value) { return value(low) + (value(high) - value(low)) * part; };
-    const float more = gainOf(std::clamp(taste_.voice + (taste_.calibrate ? now([&](int cell) { return map_->balance(cell); }) : 0.0f), -kMostApart, kMostApart));
-    const float sung = now([&](int cell) { return map_->voice(cell); });
+    // 整首歌里人声和伴奏各加多少都不变，开口唱、停下来时伴奏也不会跟着起伏
+    const float more = gainOf(std::clamp(taste_.voice + (taste_.calibrate ? map_->recipe().lift : 0.0f), -kMostApart, kMostApart));
+    const float sung = map_->recipe().sung;
     float backing = 1.0f / std::sqrt(sung * more * more + 1.0f - sung);
     float voice = more * backing;
     if (backing > gainOf(kMostBacking)) {

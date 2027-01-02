@@ -12,7 +12,7 @@ namespace {
 constexpr std::array<uint8_t, 4> kMagic{'N', 'S', 'P', '2'};
 /** 标志、版本、格数、校验和 */
 constexpr size_t kHeaderSize = 16;
-constexpr size_t kRecipeSize = 7;
+constexpr size_t kRecipeSize = 9;
 constexpr size_t kSoundSize = 3 * kPlaces * kGroups;
 constexpr float kRoomStep = 0.25f;
 constexpr float kShelfStep = 0.1f;
@@ -49,6 +49,8 @@ void putSide(std::vector<uint8_t>& out, const Recipe& recipe, const PlaceSounds&
     out.push_back(recipe.plain ? 1 : 0);
     out.push_back(byteOf(recipe.low / kShelfStep + 128.0f));
     out.push_back(byteOf(recipe.high / kShelfStep + 128.0f));
+    out.push_back(byteOf(recipe.lift / kShelfStep + 128.0f));
+    out.push_back(byteOf(recipe.sung * 255.0f));
     for (const auto& place : sounds) {
         for (const PlaceSound& sound : place) {
             out.push_back(byteOf(sound.lean * 127.0f + 128.0f));
@@ -66,6 +68,8 @@ void getSide(const uint8_t* data, Recipe& recipe, PlaceSounds& sounds) {
     recipe.plain = data[4] != 0;
     recipe.low = (static_cast<float>(data[5]) - 128.0f) * kShelfStep;
     recipe.high = (static_cast<float>(data[6]) - 128.0f) * kShelfStep;
+    recipe.lift = (static_cast<float>(data[7]) - 128.0f) * kShelfStep;
+    recipe.sung = static_cast<float>(data[8]) / 255.0f;
     data += kRecipeSize;
     for (auto& place : sounds) {
         for (PlaceSound& sound : place) {
@@ -96,12 +100,6 @@ public:
 
     template <class Coder>
     void loud(Coder& coder, uint8_t& now) { loud_.step(coder, now); }
-
-    template <class Coder>
-    void balance(Coder& coder, uint8_t& level, uint8_t& voice) {
-        balance_.step(coder, level);
-        voice_.step(coder, voice);
-    }
 
 private:
     static constexpr int kSkip = 3;
@@ -149,7 +147,7 @@ private:
     SymbolModel<3> middle_{9 * kShareLevels};
     SymbolModel<3> around_{kSkip * 9 * kShareLevels};
     SymbolModel<3> behind_{9 * kShareLevels};
-    Curve loud_, balance_, voice_;
+    Curve loud_;
     std::array<uint8_t, kFineBands> beforeMiddle_{};
     std::array<uint8_t, kFineBands> beforeAround_{};
     std::array<uint8_t, kFineBands> beforeBehind_{};
@@ -159,7 +157,7 @@ private:
 
 std::vector<uint8_t> Scene::encode() const {
     if (middle.empty() || around.size() != middle.size() || behind.size() != middle.size() || loud.size() != middle.size() * kFramesPerCell ||
-        balance.size() != middle.size() || voice.size() != middle.size() || middle.size() > static_cast<size_t>(kMaxCells)) {
+        middle.size() > static_cast<size_t>(kMaxCells)) {
         return {};
     }
     std::vector<uint8_t> body;
@@ -175,9 +173,6 @@ std::vector<uint8_t> Scene::encode() const {
             uint8_t value = loud[cell * kFramesPerCell + i];
             cells.loud(coder, value);
         }
-        uint8_t level = balance[cell];
-        uint8_t part = voice[cell];
-        cells.balance(coder, level, part);
     }
     coder.finish();
     std::vector<uint8_t> out(kMagic.begin(), kMagic.end());
@@ -210,14 +205,11 @@ std::shared_ptr<const SpatialMap> SpatialMap::decode(const uint8_t* data, size_t
     scene.around.reserve(expected);
     scene.behind.reserve(expected);
     scene.loud.reserve(expected * kFramesPerCell);
-    scene.balance.reserve(expected);
-    scene.voice.reserve(expected);
     for (uint32_t cell = 0; cell < count; ++cell) {
         cells.cell(coder, scene.middle.emplace_back(), scene.around.emplace_back(), scene.behind.emplace_back());
         for (int i = 0; i < kFramesPerCell; ++i) {
             cells.loud(coder, scene.loud.emplace_back());
         }
-        cells.balance(coder, scene.balance.emplace_back(), scene.voice.emplace_back());
         if (coder.overrun()) {
             return nullptr;
         }

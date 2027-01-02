@@ -32,15 +32,8 @@ constexpr float kMostShelf = 1.5f;
  * 出处：Gerdes 和 Siedenburg 2023，JASA Express Letters；欧洲声学大会 2025，论文 716
  */
 constexpr float kBalanced = 2.0f;
-/** 整首偏出去的全补。同一首里，这一段比整首偏出去的只补七成：人声要稳，副歌也还是要比主歌有气势 */
-constexpr float kMomentPull = 0.7f;
 /** 相对伴奏最多加减多少 dB。再大的话，认错的地方就听得出来了 */
 constexpr float kMostBalance = 6.0f;
-/** 像推推子那样慢慢走，听不出在动 */
-constexpr double kRideSeconds = 3.0;
-constexpr double kGlideSeconds = 2.0;
-/** 没在唱的时候靠向整首的平均，相当于平均值唱了这么多秒 */
-constexpr double kPriorSeconds = 0.5;
 /** 人声占不到这么多的格子当成没在唱；唱着的格子不到这么多，当成没有人声的歌 */
 constexpr float kSinging = 0.1f;
 constexpr double kLeastSung = 0.05;
@@ -172,44 +165,28 @@ void SceneMaker::hearSinging(const SpatialSong& song, const float* shares) {
 }
 
 /**
- * 像混音师推推子：人声太小的地方往上抬，太大的往下压，让它一直和伴奏平衡
+ * 人声太小的歌往上抬，太大的往下压，整首歌只用这一个值，从头到尾不变
  *
- * 只记两边相对差多少，播放时抬一边就压另一边，总响度不变。没有人唱的歌不动，不然抬的是认错的乐器
+ * 只看有人唱的地方两边差多少。没有人唱的歌不动，不然抬的是认错的乐器
  */
 void SceneMaker::balanceVoice() {
-    const size_t count = voice_.size();
-    std::vector<float> part(count), sungVoice(count), sungRest(count);
     double voice = 0.0;
     double rest = 0.0;
+    double sungVoice = 0.0;
+    double sungRest = 0.0;
     size_t sung = 0;
-    for (size_t at = 0; at < count; ++at) {
-        part[at] = voice_[at] / (voice_[at] + rest_[at] + kTiny);
-        if (part[at] > kSinging) {
-            voice += sungVoice[at] = voice_[at];
-            rest += sungRest[at] = rest_[at];
+    for (size_t at = 0; at < voice_.size(); ++at) {
+        voice += voice_[at];
+        rest += rest_[at];
+        if (voice_[at] > kSinging * (voice_[at] + rest_[at])) {
+            sungVoice += voice_[at];
+            sungRest += rest_[at];
             ++sung;
         }
     }
-    scene_.balance.assign(count, kBalanceMiddle);
-    for (const float value : steady(part, kSteadySeconds)) {
-        scene_.voice.push_back(static_cast<uint8_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * (kVoiceLevels - 1))));
-    }
-    if (static_cast<double>(sung) < kLeastSung * static_cast<double>(count) || voice <= 0.0 || rest <= 0.0) {
-        return;
-    }
-    const auto decibels = [](double above, double below) { return static_cast<float>(10.0 * std::log10((above + 1e-20) / (below + 1e-20))); };
-    const float song = decibels(voice, rest);
-    const double prior = kPriorSeconds / kRideSeconds / static_cast<double>(sung);
-    sungVoice = steady(sungVoice, kRideSeconds);
-    sungRest = steady(sungRest, kRideSeconds);
-    std::vector<float> ride(count);
-    for (size_t at = 0; at < count; ++at) {
-        const float moment = decibels(sungVoice[at] + prior * voice, sungRest[at] + prior * rest);
-        ride[at] = std::clamp(kBalanced - song + kMomentPull * (song - moment), -kMostBalance, kMostBalance);
-    }
-    ride = steady(ride, kGlideSeconds);
-    for (size_t at = 0; at < count; ++at) {
-        scene_.balance[at] = static_cast<uint8_t>(kBalanceMiddle + std::lround(ride[at] / kBalanceStep));
+    scene_.recipe.sung = voice + rest > 0.0 ? static_cast<float>(std::clamp(voice / (voice + rest), 0.0, 1.0)) : 0.0f;
+    if (static_cast<double>(sung) >= kLeastSung * static_cast<double>(voice_.size()) && sungVoice > 0.0 && sungRest > 0.0) {
+        scene_.recipe.lift = std::clamp(kBalanced - static_cast<float>(10.0 * std::log10(sungVoice / sungRest)), -kMostBalance, kMostBalance);
     }
 }
 
