@@ -97,7 +97,7 @@ bool plausible(const Ear& ear) {
 } // namespace
 
 float MeasuredEars::tunedAt(double hz) const {
-    const auto between = [hz](double from, double to) { return static_cast<float>(std::clamp(std::log(hz / from) / std::log(to / from), 0.0, 1.0)); };
+    const auto between = [hz](double start, double end) { return static_cast<float>(std::clamp(std::log(hz / start) / std::log(end / start), 0.0, 1.0)); };
     const float high = between(4800.0, 6500.0);
     return presence * between(1500.0, 2200.0) * (1.0f - high) + treble * high;
 }
