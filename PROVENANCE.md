@@ -22,3 +22,7 @@ This repository started on 27 December 2026 from files that were kept twice, onc
 | `fixtures/clock` | `modules/ltwlan/src/test/resources/beatsync` | `src-tauri/crates/neri-lanltw/tests/fixtures` | Identical |
 
 Authors of these files before the move, from the commits of both repositories: [cwuom](https://github.com/cwuom), INTENTION, [Hunter478-cell](https://github.com/Hunter478-cell).
+
+## Measured data
+
+`native/spatial/neri_spatial_ear.inc` holds 13 numbers for each of 104 frequency bands: how much energy each of the 5.1 channels sends to the two ears, and how the channels add up there. They were measured on 31 December 2026 from the output of the generic head of `AUSpatialMixer` on macOS, averaged over three head directions and over left and right. The file contains no impulse responses, and none can be reconstructed from it. The renderer only uses the numbers to keep the tone of the song unchanged.

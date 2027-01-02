@@ -11,6 +11,7 @@ The parts that every NeriPlayer client shares. [NeriPlayer](https://github.com/c
 | [native/dsp](./native/dsp) | Sound engine: equalizer, loudness, compressor, limiter, spatial effects, crossfeed, reverb, and the effect chain for mods | Android, iOS, desktop |
 | [native/lyricalign](./native/lyricalign) | Word timing for lyrics: features, pronunciation, CTC alignment | Android, iOS, desktop |
 | [native/vocalsep](./native/vocalsep) | Spectrogram front and back end of vocal separation | Android, iOS, desktop |
+| [native/spatial](./native/spatial) | Stereo to 5.1 for headphones: analyses a song together with its separated voice, stores how loud each band is in front, at the sides and in the middle, and renders the six channels during playback | Android, iOS |
 | [native/tests](./native/tests) | Tests of the C++ code | all |
 | [mod/assets/mod](./mod/assets/mod) | Mod runtime scripts, bundled mods, starting points, API index and [type declarations](./mod/assets/mod/neri-mod.d.ts) | Android, iOS, desktop |
 | [mod/examples](./mod/examples) | Example mods. The clients run them as tests | all |
@@ -47,8 +48,8 @@ git clone --recurse-submodules <client repository>
 git submodule update --init --recursive      # in a checkout that already exists
 ```
 
-- **CMake**: `add_subdirectory(<core>/native neri_core)` provides `neri_dsp_core`, `neri_vocalsep_core` and `neri_lyricalign_core`. Tests and `-Werror` are off when the project is not the top level.
-- **Other build systems**: compile `native/<library>/*.cpp` as C++17 with `native` as include path. Turn on optimization for `vocalsep` and `lyricalign` in debug builds too, they are unusably slow without it.
+- **CMake**: `add_subdirectory(<core>/native neri_core)` provides `neri_dsp_core`, `neri_vocalsep_core`, `neri_lyricalign_core` and `neri_spatial_core`. Tests and `-Werror` are off when the project is not the top level.
+- **Other build systems**: compile `native/<library>/*.cpp` as C++17 with `native` as include path. Turn on optimization for `vocalsep`, `lyricalign` and `spatial` in debug builds too, they are unusably slow without it. `lyricalign` and `spatial` need `vocalsep`.
 - **Sound parameters**: the engine takes a flat array of floats. The indexes and the length are in [neri_dsp_params.h](./native/dsp/neri_dsp_params.h). An array of any other length must be refused by the bridge.
 - **Mods**: package `mod/assets`. The scripts are read as `mod/<name>`. A client lists the features it does not have in `boot.absent`, and `neri.has()` then answers false for them.
 

@@ -12,6 +12,8 @@ neri_core_library(neri_dsp_core dsp OPTIMIZE RELEASE)
 neri_core_library(neri_vocalsep_core vocalsep OPTIMIZE ALWAYS)
 neri_core_library(neri_lyricalign_core lyricalign OPTIMIZE ALWAYS)
 target_link_libraries(neri_lyricalign_core PRIVATE neri_vocalsep_core)
+neri_core_library(neri_spatial_core spatial OPTIMIZE ALWAYS)
+target_link_libraries(neri_spatial_core PUBLIC neri_vocalsep_core)
 
 if(NERI_CORE_TESTS)
     enable_testing()
