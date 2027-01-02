@@ -1,23 +1,42 @@
 #include "spatial/neri_spatial_analyzer.h"
+#include "spatial/neri_spatial_coder.h"
+#include "spatial/neri_spatial_head.h"
 #include "spatial/neri_spatial_renderer.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <limits>
 #include <new>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 using namespace neri::spatial;
 
 namespace {
 
 std::atomic<long> allocations{0};
+/** 现在占着多少字节，和这段时间里最多占过多少 */
+std::atomic<long> heldBytes{0}, peakBytes{0};
+/** 大于等于 0 时，别的线程再分配这么多次就没有内存了 */
+std::atomic<long> allocationsLeft{-1};
+const std::thread::id kMain = std::this_thread::get_id();
 
 #define CHECK(condition)                                                                      \
     do {                                                                                      \
@@ -90,39 +109,88 @@ Stereo add(const Stereo& a, const Stereo& b) {
     return out;
 }
 
-std::vector<uint8_t> analyze(SpatialAnalyzer& analyzer, const Stereo& mix, const Stereo& voice, int step = 5000) {
-    const int frames = static_cast<int>(mix[0].size());
-    for (int at = 0; at < frames; at += step) {
-        analyzer.push(&mix[0][at], &mix[1][at], &voice[0][at], &voice[1][at], std::min(step, frames - at));
+enum Stem { kVoice, kDrums, kBass, kGuitar, kPiano, kOther, kStems };
+
+using Mix = std::array<float, kStems>;
+
+/** 每一格每个频带都是同一份占比 */
+std::vector<float> evenShares(const SpatialSong& song, const Mix& mix) {
+    std::vector<float> out;
+    for (int cell = 0; cell < song.cells(); ++cell) {
+        for (const float part : mix) {
+            out.insert(out.end(), kFineBands, part);
+        }
     }
-    return analyzer.finish();
+    return out;
 }
 
-std::shared_ptr<const SpatialMap> mapOf(const Stereo& mix, const Stereo& voice, double rate = 44100.0) {
-    SpatialAnalyzer analyzer(rate);
-    const auto data = analyze(analyzer, mix, voice);
+std::unique_ptr<SpatialSong> listen(const Stereo& mix, double rate, int step = 5000) {
+    auto song = std::make_unique<SpatialSong>(rate);
+    const int frames = static_cast<int>(mix[0].size());
+    for (int at = 0; at < frames; at += step) {
+        song->push(&mix[0][at], &mix[1][at], std::min(step, frames - at));
+    }
+    song->finish();
+    return song;
+}
+
+/** 没说人声和伴奏怎么平衡的，就是不用动 */
+std::shared_ptr<const SpatialMap> decode(Scene scene) {
+    if (scene.balance.empty()) {
+        scene.balance.assign(scene.middle.size(), kBalanceMiddle);
+        scene.voice.assign(scene.middle.size(), 0);
+    }
+    const auto data = scene.encode();
     return SpatialMap::decode(data.data(), data.size());
 }
+
+Scene sceneOf(const SpatialSong& song, const std::vector<float>& shares) {
+    SceneMaker maker;
+    maker.add(song, shares);
+    return maker.finish(song.loudness());
+}
+
+/** 只留下摆在哪里；该不该拆、按歌校准多少另外测 */
+Scene onlyPlaces(Scene scene) {
+    scene.recipe.plain = false;
+    scene.recipe.low = scene.recipe.high = 0.0f;
+    std::fill(scene.balance.begin(), scene.balance.end(), static_cast<uint8_t>(kBalanceMiddle));
+    return scene;
+}
+
+/** 占比整首不变时的摆法 */
+
+std::shared_ptr<const SpatialMap> mapOf(const Stereo& mix, const Mix& shares, double rate = 44100.0) {
+    const auto song = listen(mix, rate);
+    return decode(onlyPlaces(sceneOf(*song, evenShares(*song, shares))));
+}
+
+constexpr Mix kOnlyVoice{1.0f};
+constexpr Mix kOnlyDrums{0.0f, 1.0f};
+constexpr Mix kOnlyOther{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+constexpr Mix kHalfVoice{0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f};
 
 std::vector<float> renderAll(SpatialRenderer& renderer, const Stereo& in, uint32_t seed = 3) {
     Random random(seed);
     const int frames = static_cast<int>(in[0].size());
-    std::vector<float> out(static_cast<size_t>(frames) * SpatialRenderer::kChannels);
+    const auto channels = static_cast<size_t>(renderer.channels());
+    std::vector<float> out(static_cast<size_t>(frames) * channels);
     int got = 0;
     for (int at = 0; at < frames;) {
         at += renderer.push(&in[0][at], &in[1][at], std::min<int>(1 + static_cast<int>(random.next() % 1024u), frames - at));
-        got += renderer.pull(&out[static_cast<size_t>(got) * SpatialRenderer::kChannels], 1 + static_cast<int>(random.next() % 1500u));
+        got += renderer.pull(&out[static_cast<size_t>(got) * channels], 1 + static_cast<int>(random.next() % 1500u));
     }
     renderer.finish();
-    got += renderer.pull(&out[static_cast<size_t>(got) * SpatialRenderer::kChannels], frames - got);
-    out.resize(static_cast<size_t>(got + renderer.available()) * SpatialRenderer::kChannels);
+    got += renderer.pull(&out[static_cast<size_t>(got) * channels], frames - got);
+    out.resize(static_cast<size_t>(got + renderer.available()) * channels);
     return out;
 }
 
-double power(const std::vector<float>& six, int channel, size_t from = 0) {
+/** 一个声道的能量；自己渲染的只有左右耳两个声道 */
+double power(const std::vector<float>& out, int channel, size_t from = 0, int channels = SpatialRenderer::kChannels) {
     double sum = 0.0;
-    for (size_t i = from * 6 + static_cast<size_t>(channel); i < six.size(); i += 6) {
-        sum += static_cast<double>(six[i]) * six[i];
+    for (size_t i = from * static_cast<size_t>(channels) + static_cast<size_t>(channel); i < out.size(); i += static_cast<size_t>(channels)) {
+        sum += static_cast<double>(out[i]) * out[i];
     }
     return sum;
 }
@@ -164,55 +232,82 @@ bool testCoderRoundTrip() {
     return true;
 }
 
-MapFrame randomFrame(Random& random) {
-    MapFrame frame;
-    for (auto& value : frame.centre) {
-        value = static_cast<uint8_t>(random.next() % kGainLevels);
-    }
-    for (int part = 0; part < 2; ++part) {
-        for (auto& value : frame.side[part]) {
-            value = static_cast<uint8_t>(random.next() % kGainLevels);
+Scene randomScene(Random& random, int cells) {
+    Scene scene;
+    scene.recipe.openFront = static_cast<float>(random.next() % 70u) * 0.05f;
+    scene.recipe.openAround = static_cast<float>(random.next() % 140u) * 0.05f;
+    scene.recipe.room = static_cast<float>(random.next() % 160u) * -0.25f;
+    scene.recipe.plain = random.next() % 2u == 0;
+    scene.recipe.low = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
+    scene.recipe.high = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
+    for (auto& place : scene.sounds) {
+        for (auto& sound : place) {
+            sound = {random.noise(), random.noise(), std::fabs(random.noise())};
         }
-        for (auto& value : frame.tone[part]) {
-            value = static_cast<uint8_t>(random.next() % kToneLevels);
+    }
+    scene.middle.resize(static_cast<size_t>(cells));
+    scene.around.resize(static_cast<size_t>(cells));
+    scene.behind.resize(static_cast<size_t>(cells));
+    for (int cell = 0; cell < cells; ++cell) {
+        for (int band = 0; band < kFineBands; ++band) {
+            scene.middle[cell][band] = static_cast<uint8_t>(random.next() % kShareLevels);
+            scene.around[cell][band] = static_cast<uint8_t>(random.next() % kShareLevels);
+            scene.behind[cell][band] = static_cast<uint8_t>(random.next() % kShareLevels);
         }
     }
-    frame.loud = static_cast<uint8_t>(random.next() % 32u);
-    return frame;
+    for (int i = 0; i < cells * kFramesPerCell; ++i) {
+        scene.loud.push_back(static_cast<uint8_t>(random.next() % 64u));
+    }
+    for (int cell = 0; cell < cells; ++cell) {
+        scene.balance.push_back(static_cast<uint8_t>(random.next() % 64u));
+        scene.voice.push_back(static_cast<uint8_t>(random.next() % kVoiceLevels));
+    }
+    return scene;
 }
 
 bool testMapRoundTrip() {
     Random random(2);
-    std::vector<MapFrame> frames(301);
-    MapWriter writer;
-    for (auto& frame : frames) {
-        frame = randomFrame(random);
-        writer.add(frame);
-    }
-    const auto data = writer.finish();
-    const auto map = SpatialMap::decode(data.data(), data.size());
+    const Scene scene = randomScene(random, 151);
+    const auto map = decode(scene);
     CHECK(map != nullptr);
-    CHECK(map->frames() == 301);
-    CHECK(map->halves() == 151);
-    for (int at = 0; at < map->frames(); ++at) {
-        CHECK(std::equal(frames[at].centre.begin(), frames[at].centre.end(), map->centre(at)));
-        CHECK(map->loudness(at) == static_cast<float>(frames[at].loud) * kLoudStep + kLoudFloor);
-        const MapFrame& even = frames[at / 2 * 2];
-        for (int part = 0; part < 2; ++part) {
-            CHECK(std::equal(even.side[part].begin(), even.side[part].end(), map->side(at / 2, part)));
-            CHECK(std::equal(even.tone[part].begin(), even.tone[part].end(), map->tone(at / 2, part)));
+    CHECK(map->cells() == 151);
+    CHECK(map->frames() == 302);
+    CHECK(std::fabs(map->recipe().openFront - scene.recipe.openFront) < 0.001f);
+    CHECK(std::fabs(map->recipe().openAround - scene.recipe.openAround) < 0.001f);
+    CHECK(map->recipe().plain == scene.recipe.plain);
+    CHECK(std::fabs(map->recipe().low - scene.recipe.low) < 0.06f);
+    CHECK(std::fabs(map->recipe().high - scene.recipe.high) < 0.06f);
+    CHECK(std::fabs(map->recipe().room - scene.recipe.room) < 0.001f);
+    CHECK(std::fabs(map->recipe().near - scene.recipe.near) < 0.003f);
+    for (int place = 0; place < kPlaces; ++place) {
+        for (int group = 0; group < kGroups; ++group) {
+            const PlaceSound& want = scene.sounds[place][group];
+            const PlaceSound& got = map->sounds()[place][group];
+            CHECK(std::fabs(want.lean - got.lean) < 0.005f && std::fabs(want.same - got.same) < 0.005f && std::fabs(want.part - got.part) < 0.003f);
         }
     }
+    constexpr float kTop = kShareLevels - 1;
+    for (int cell = 0; cell < map->cells(); ++cell) {
+        CHECK(map->balance(cell) == (static_cast<float>(scene.balance[cell]) - kBalanceMiddle) * kBalanceStep);
+        CHECK(map->voice(cell) == static_cast<float>(scene.voice[cell]) / (kVoiceLevels - 1));
+        for (int band = 0; band < kFineBands; ++band) {
+            const auto middle = static_cast<float>(scene.middle[cell][band]) / kTop;
+            CHECK(map->middle(cell, band) == middle);
+            CHECK(std::fabs(map->around(cell, band) - (1.0f - middle) * static_cast<float>(scene.around[cell][band]) / kTop) < 1e-6f);
+            const float behind = static_cast<float>(scene.behind[cell][band]) / kTop;
+            CHECK(map->around(cell, band) == 0.0f || std::fabs(map->behind(cell, band) - kMostBehind * behind * behind) < 1e-6f);
+        }
+    }
+    for (int frame = 0; frame < map->frames(); ++frame) {
+        CHECK(map->loudness(frame) == static_cast<float>(scene.loud[frame]) * kLoudStep + kLoudFloor);
+    }
+    CHECK(Scene{}.encode().empty());
     return true;
 }
 
 bool testDamagedMapIsRefused() {
     Random random(3);
-    MapWriter writer;
-    for (int i = 0; i < 40; ++i) {
-        writer.add(randomFrame(random));
-    }
-    const auto good = writer.finish();
+    const auto good = randomScene(random, 20).encode();
     CHECK(SpatialMap::decode(good.data(), good.size()) != nullptr);
     CHECK(SpatialMap::decode(nullptr, 0) == nullptr);
     for (size_t size = 0; size < good.size(); size += 7) {
@@ -230,96 +325,105 @@ bool testDamagedMapIsRefused() {
 bool testWrongLengthIsRefused() {
     for (const bool quiet : {false, true}) {
         Random random(4);
-        MapWriter writer;
-        for (int i = 0; i < 2000; ++i) {
-            writer.add(quiet ? MapFrame{} : randomFrame(random));
+        Scene scene = randomScene(random, 2000);
+        if (quiet) {
+            scene.middle.assign(2000, {});
+            scene.around.assign(2000, {});
+            scene.behind.assign(2000, {});
+            scene.loud.assign(4000, 0);
+            scene.balance.assign(2000, 0);
+            scene.voice.assign(2000, 0);
         }
-        const auto good = writer.finish();
+        const auto good = scene.encode();
         CHECK(SpatialMap::decode(good.data(), good.size()) != nullptr);
-        for (uint32_t frames = 1; frames < 4096; frames += frames < 1990 || frames > 2010 ? 13 : 1) {
+        for (uint32_t cells = 1; cells < 4096; cells += cells < 1990 || cells > 2010 ? 13 : 1) {
             auto bad = good;
-            bad[8] = static_cast<uint8_t>(frames);
-            bad[9] = static_cast<uint8_t>(frames >> 8);
+            bad[8] = static_cast<uint8_t>(cells);
+            bad[9] = static_cast<uint8_t>(cells >> 8);
             const bool accepted = SpatialMap::decode(bad.data(), bad.size()) != nullptr;
-            CHECK(frames == 2000 ? accepted : !accepted || (quiet && (frames == 1999 || frames == 2001)));
+            CHECK(cells == 2000 ? accepted : !accepted || (quiet && cells >= 1998 && cells <= 2002));
         }
     }
     return true;
 }
 
-/** 分析时认定低音不分出去，音色也是照这个补的，放的时候也不能分 */
+/** 环绕音箱的低音在耳边会发虚，分析时就不能分出去；自己渲染时低音也不经过头部 */
 bool testBassStaysInFront() {
     const double rate = 48000.0;
-    MapWriter writer;
-    MapFrame frame;
-    for (int part = 0; part < 2; ++part) {
-        frame.tone[part].fill(kToneZero);
-        frame.side[part].fill(kGainLevels - 1);
-    }
-    frame.centre.fill((kGainLevels - 1) / 2);
-    for (int i = 0; i < 100; ++i) {
-        writer.add(frame);
-    }
-    const auto data = writer.finish();
-    const auto map = SpatialMap::decode(data.data(), data.size());
-    const auto heard = [&](double hz) {
+    const auto heard = [&](double hz, Room room) {
         Stereo in = silence(static_cast<size_t>(rate * 2));
         for (size_t i = 0; i < in[0].size(); ++i) {
             in[0][i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * hz * static_cast<double>(i) / rate));
         }
-        SpatialRenderer renderer(map, rate, 1024);
+        SpatialRenderer renderer(mapOf(in, kOnlyOther, rate), rate, 1024, room);
         const auto out = renderAll(renderer, in);
         const size_t from = 9600;
-        return (power(out, 2, from) + power(out, 4, from) + power(out, 5, from)) / power(out, 0, from);
+        const auto of = [&](int channel) { return power(out, channel, from, renderer.channels()); };
+        // 只有左边有声音：自己渲染时看右耳听到多少，交给系统时看离开前面的有多少
+        return room == Room::kOwn ? of(1) / of(0) : (of(2) + of(4) + of(5)) / of(0);
     };
-    for (const double hz : {40.0, 100.0, 150.0}) {
-        CHECK(heard(hz) < 1e-4);
+    for (const Room room : {Room::kOwn, Room::kFromSystem}) {
+        for (const double hz : {40.0, 80.0, 105.0}) {
+            CHECK(heard(hz, room) < 1e-3);
+        }
+        CHECK(heard(400.0, room) > (room == Room::kOwn ? 0.1 : 0.3));
     }
-    CHECK(heard(300.0) > 0.1);
     return true;
 }
 
-/** 全部留在前方、不补音色的摆法 */
-std::shared_ptr<const SpatialMap> flatMap(int frames) {
-    MapWriter writer;
-    MapFrame frame;
-    frame.tone[0].fill(kToneZero);
-    frame.tone[1].fill(kToneZero);
-    for (int i = 0; i < frames; ++i) {
-        writer.add(frame);
-    }
-    const auto data = writer.finish();
-    return SpatialMap::decode(data.data(), data.size());
+/** 全部留在前方的摆法 */
+std::shared_ptr<const SpatialMap> flatMap(int cells) {
+    Scene scene;
+    scene.middle.assign(static_cast<size_t>(cells), {});
+    scene.around.assign(static_cast<size_t>(cells), {});
+    scene.behind.assign(static_cast<size_t>(cells), {});
+    scene.loud.assign(static_cast<size_t>(cells) * kFramesPerCell, 0);
+    return decode(scene);
 }
 
-bool testUntouchedSoundKeepsItsTiming() {
-    const auto map = flatMap(200);
+/** 补音色不能挪动时间：一声脉冲出来以后，左右两边必须对称，正中就在原来的位置 */
+bool testSoundKeepsItsTiming() {
+    Random random(8);
+    const Scene spread = randomScene(random, 60);
     for (const double rate : {44100.0, 48000.0, 96000.0}) {
         const auto frames = static_cast<size_t>(rate * 1.3) + 17;
-        const Stereo in = add(middleVoice(frames, rate), wideBacking(frames, rate));
-        SpatialRenderer renderer(map, rate, 1024);
-        CHECK(renderer.valid());
-        const auto out = renderAll(renderer, in);
-        CHECK(out.size() == frames * 6);
-        for (size_t i = 0; i < frames; ++i) {
-            CHECK(std::fabs(out[i * 6] - in[0][i] * SpatialRenderer::kHeadroom) < 2e-4f);
-            CHECK(std::fabs(out[i * 6 + 1] - in[1][i] * SpatialRenderer::kHeadroom) < 2e-4f);
-            CHECK(std::fabs(out[i * 6 + 2]) + std::fabs(out[i * 6 + 3]) + std::fabs(out[i * 6 + 4]) + std::fabs(out[i * 6 + 5]) < 2e-4f);
+        const size_t at = frames / 2;
+        Stereo in = silence(frames);
+        in[0][at] = 0.5f;
+        for (const auto& map : {flatMap(100), decode(spread)}) {
+            SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
+            CHECK(renderer.valid());
+            const auto out = renderAll(renderer, in);
+            CHECK(out.size() == frames * 6);
+            for (const int channel : {0, 2, 4}) {
+                const auto value = [&](size_t i) { return std::fabs(out[i * 6 + static_cast<size_t>(channel)]); };
+                for (size_t i = 0; i < frames; ++i) {
+                    CHECK(value(i) <= value(at));
+                }
+                for (size_t k = 1; k < 200; ++k) {
+                    CHECK(std::fabs(value(at + k) - value(at - k)) < 0.02f);
+                }
+            }
+            CHECK(power(out, 3) == 0.0);
+            CHECK(power(out, 5) < 1e-9);
         }
     }
     return true;
 }
 
 bool testLatencyIsEnough() {
-    for (const double rate : {44100.0, 48000.0}) {
+    for (const double rate : {8000.0, 11025.0, 16000.0, 22050.0, 24000.0, 32000.0, 44100.0, 48000.0, 88200.0, 96000.0}) {
         SpatialRenderer renderer(flatMap(100), rate, 1024);
-        const Stereo in = wideBacking(static_cast<size_t>(rate), rate);
+        const Stereo in = wideBacking(static_cast<size_t>(renderer.latency()) + 1024 * 300, rate);
         int fed = 0;
         while (fed < renderer.latency()) {
             fed += renderer.push(&in[0][fed], &in[1][fed], std::min(1024, renderer.latency() - fed));
         }
-        std::vector<float> out(1024 * 6);
-        for (const int want : {1, 480, 1024, 7, 960, 333}) {
+        std::vector<float> out(1024 * SpatialRenderer::kEars);
+        const std::array<int, 7> sizes{1, 480, 1024, 7, 960, 333, 1000};
+        for (size_t round = 0; round < 300; ++round) {
+            // 各种长短混着取，再一直取同样长的，凑不满一步的零头才都会遇到
+            const int want = round < 100 ? sizes[round % sizes.size()] : round < 200 ? 1000 : 1024;
             CHECK(renderer.push(&in[0][fed], &in[1][fed], want) == want);
             fed += want;
             CHECK(renderer.available() >= want);
@@ -333,7 +437,7 @@ bool testLatencyIsEnough() {
 bool testNothingIsLostWhenTheOutputWaits() {
     const auto frames = static_cast<size_t>(44100 * 3);
     const Stereo voice = middleVoice(frames, 44100.0);
-    const auto map = mapOf(voice, voice);
+    const auto map = mapOf(voice, kHalfVoice);
     CHECK(map != nullptr);
     SpatialRenderer renderer(map, 44100.0, 512);
     int taken = 0;
@@ -343,16 +447,16 @@ bool testNothingIsLostWhenTheOutputWaits() {
     CHECK(taken > renderer.latency());
     renderer.finish();
     CHECK(renderer.available() == taken);
-    std::vector<float> out(static_cast<size_t>(taken) * SpatialRenderer::kChannels);
+    std::vector<float> out(static_cast<size_t>(taken) * SpatialRenderer::kEars);
     CHECK(renderer.pull(out.data(), taken) == taken);
     // 环形队列要是被写过头，前面的声音会被后面的盖掉
     SpatialRenderer steady(map, 44100.0, 512);
     std::vector<float> expected;
-    std::vector<float> block(512 * SpatialRenderer::kChannels);
+    std::vector<float> block(512 * SpatialRenderer::kEars);
     const auto drain = [&] {
-        for (int got = renderer.kChannels; got > 0;) {
+        for (int got = 1; got > 0;) {
             got = steady.pull(block.data(), 512);
-            expected.insert(expected.end(), block.begin(), block.begin() + got * SpatialRenderer::kChannels);
+            expected.insert(expected.end(), block.begin(), block.begin() + got * SpatialRenderer::kEars);
         }
     };
     for (int at = 0; at < taken;) {
@@ -365,69 +469,1220 @@ bool testNothingIsLostWhenTheOutputWaits() {
     return true;
 }
 
+/** 两只耳朵一共收到多少能量，按频段。从音箱放出来的各声道两两之间的关系都算上，和渲染里的公式无关 */
+std::array<double, kGroups> atTheEars(const std::vector<float>& heard, double rate, Room room) {
+    const size_t channels = room == Room::kOwn ? SpatialRenderer::kEars : SpatialRenderer::kChannels;
+    const int size = windowSizeFor(rate);
+    neri::vocalsep::RealFft fft(size);
+    const auto bands = bandsOfBins(size, rate);
+    std::array<std::vector<float>, 6> re;
+    std::array<std::vector<float>, 6> im;
+    for (int i = 0; i < 6; ++i) {
+        re[i].resize(static_cast<size_t>(size / 2 + 1));
+        im[i].resize(re[i].size());
+    }
+    std::vector<float> block(static_cast<size_t>(size));
+    std::array<double, kGroups> out{};
+    constexpr std::array<size_t, 6> kChannel{0, 1, 2, 4, 5, 3};
+    for (size_t from = 0; from + block.size() <= heard.size() / channels; from += block.size() / 2) {
+        for (size_t i = 0; i < channels; ++i) {
+            for (size_t k = 0; k < block.size(); ++k) {
+                block[k] = heard[(from + k) * channels + kChannel[i]] * static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / size));
+            }
+            fft.forward(block.data(), re[i].data(), im[i].data());
+        }
+        for (size_t bin = 0; bin < re[0].size(); ++bin) {
+            if (bands[bin] < 0) {
+                continue;
+            }
+            const Ear& ear = earTable()[bands[bin]];
+            const auto both = [&](int a, int b) { return static_cast<double>(re[a][bin]) * re[b][bin] + static_cast<double>(im[a][bin]) * im[b][bin]; };
+            // 反射比直达声晚，两路之间的相位差也要算，只算实部会多出几分之一分贝
+            const auto turn = [&](int a, int b) { return static_cast<double>(im[a][bin]) * re[b][bin] - static_cast<double>(re[a][bin]) * im[b][bin]; };
+            const auto cross = [&](float real, float imaginary, int a, int b) { return 2.0 * (real * both(a, b) - imaginary * turn(a, b)); };
+            double& sum = out[groupOf(bands[bin])];
+            if (room == Room::kOwn) {
+                sum += both(0, 0) + both(1, 1);
+                continue;
+            }
+            sum += ear.front * (both(0, 0) + both(1, 1)) + ear.centre * both(2, 2) + ear.side * (both(3, 3) + both(4, 4)) + 2.0 * ear.frontPair * both(0, 1) + 2.0 * ear.sidePair * both(3, 4);
+            sum += cross(ear.centreFrontRe, ear.centreFrontIm, 2, 0) + cross(ear.centreFrontRe, ear.centreFrontIm, 2, 1);
+            sum += cross(ear.centreSideRe, ear.centreSideIm, 2, 3) + cross(ear.centreSideRe, ear.centreSideIm, 2, 4);
+            sum += cross(ear.sameRe, ear.sameIm, 0, 3) + cross(ear.sameRe, ear.sameIm, 1, 4) + cross(ear.acrossRe, ear.acrossIm, 0, 4) + cross(ear.acrossRe, ear.acrossIm, 1, 3);
+        }
+    }
+    return out;
+}
+
+/** 换了位置以后，每个频段到耳边都要和原来一样响，不然人声会显得远、整首会变亮 */
+bool testEveryPlaceIsAsLoudAsBefore() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 8);
+    Stereo in = wideBacking(frames, rate);
+    Random random(21);
+    for (size_t i = 0; i < frames; ++i) {
+        // 左右有一部分相同，单独留意互相关有没有算进去
+        const float both = 0.05f * random.noise();
+        for (auto& channel : in) {
+            channel[i] = channel[i] * 0.3f + 0.05f * random.noise() + both;
+        }
+    }
+    std::vector<float> plain(frames * 6);
+    for (size_t i = 0; i < frames; ++i) {
+        plain[i * 6] = in[0][i];
+        plain[i * 6 + 1] = in[1][i];
+    }
+    // 参照是同样的能量不经过耳朵：把耳形表换成 1
+    const int size = windowSizeFor(rate);
+    neri::vocalsep::RealFft fft(size);
+    const auto bands = bandsOfBins(size, rate);
+    std::array<double, kGroups> before{};
+    std::vector<float> block(static_cast<size_t>(size));
+    std::vector<float> re(block.size() / 2 + 1);
+    std::vector<float> im(re.size());
+    for (size_t from = 0; from + block.size() <= frames; from += block.size() / 2) {
+        for (const auto& channel : in) {
+            for (size_t k = 0; k < block.size(); ++k) {
+                block[k] = channel[from + k] * static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / size));
+            }
+            fft.forward(block.data(), re.data(), im.data());
+            for (size_t bin = 0; bin < re.size(); ++bin) {
+                if (bands[bin] >= 0) {
+                    before[groupOf(bands[bin])] += static_cast<double>(re[bin]) * re[bin] + static_cast<double>(im[bin]) * im[bin];
+                }
+            }
+        }
+    }
+    for (const Mix& mix : {kOnlyVoice, kOnlyDrums, kOnlyOther}) {
+        for (const auto& [where, room] : {std::pair(Room::kFromSystem, Recipe::kNoRoom), std::pair(Room::kOwn, Recipe::kNoRoom), std::pair(Room::kOwn, -15.0f), std::pair(Room::kOwn, -10.0f)}) {
+            const auto song = listen(in, rate);
+            Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, mix)));
+            scene.recipe.room = room;
+            scene.recipe.near = 0.0f;
+            SpatialRenderer renderer(decode(scene), rate, 1024, where);
+            Taste taste;
+            taste.room = room == Recipe::kNoRoom ? 0.0f : 1.0f;
+            renderer.season(taste);
+            const auto after = atTheEars(renderAll(renderer, in), rate, where);
+            double whole = 0.0;
+            int first = 6;
+            // 250 Hz 以下一半直接送、一半从音箱放，不是这里要看的
+            while (groupCentre(first) < 260.0) {
+                ++first;
+            }
+            for (int group = first; group < kGroups - 1; ++group) {
+                const double change = 10.0 * std::log10(after[group] / before[group]) - 20.0 * std::log10(SpatialRenderer::kHeadroom);
+                CHECK(std::fabs(change) < 1.25);
+                whole += change / (kGroups - 1 - first);
+            }
+            // 耳边表一段只有一个平均值，有反射时偏高；用逐个频率的真实耳形算，差不到 0.1 dB
+            CHECK(std::fabs(whole) < (room == Recipe::kNoRoom ? 0.15 : 0.4));
+        }
+    }
+    return true;
+}
+
+/** 四周的乐器越窄，加的反射越多；本来就宽的、四周没有声音的只加最少的 */
+bool testNarrowBackingGetsMoreRoom() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const Stereo wide = wideBacking(frames, rate);
+    Stereo narrow = wide;
+    narrow[1] = narrow[0];
+    Stereo between = wide;
+    Stereo opposite = narrow;
+    for (size_t i = 0; i < frames; ++i) {
+        between[1][i] = 0.6f * wide[0][i] + 0.8f * wide[1][i];
+        opposite[1][i] = -opposite[0][i];
+    }
+    const auto roomFor = [&](const Stereo& in, const Mix& mix) {
+        const auto song = listen(in, rate);
+        return sceneOf(*song, evenShares(*song, mix)).recipe.room;
+    };
+    const float most = roomFor(narrow, kOnlyOther);
+    const float middle = roomFor(between, kOnlyOther);
+    const float little = roomFor(wide, kOnlyOther);
+    CHECK(most <= -10.0f + 0.001f);
+    CHECK(most > middle + 2.0f);
+    CHECK(middle > little + 2.0f);
+    CHECK(roomFor(opposite, kOnlyOther) == -24.0f);
+    CHECK(roomFor(narrow, kOnlyVoice) == -24.0f);
+    CHECK(roomFor(silence(frames), kOnlyOther) == -24.0f);
+    return true;
+}
+
+/** 六声道里身后两个占多少，只看 [from, to) 秒 */
+double behindIn(const std::vector<float>& six, double rate, double from, double to) {
+    double all = 0.0;
+    double back = 0.0;
+    for (size_t i = static_cast<size_t>(from * rate) * 6; i < std::min(six.size(), static_cast<size_t>(to * rate) * 6); ++i) {
+        const double power = static_cast<double>(six[i]) * six[i];
+        all += power;
+        back += i % 6 >= 4 ? power : 0.0;
+    }
+    return back / all;
+}
+
 bool testVoiceGoesToTheCentreAndBackingAround() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 6);
     const Stereo voice = middleVoice(frames, rate);
     const Stereo backing = wideBacking(frames, rate);
-    const Stereo mix = add(voice, backing);
-    SpatialAnalyzer analyzer(rate);
-    const auto data = analyze(analyzer, mix, voice);
-    CHECK(analyzer.quality().keepsTheSong());
-    const auto map = SpatialMap::decode(data.data(), data.size());
-    CHECK(map != nullptr);
-    CHECK(std::fabs(map->seconds() - 6.0) < 0.1);
-    SpatialRenderer renderer(map, rate, 1024);
+    SpatialRenderer first(mapOf(voice, kOnlyVoice), rate, 1024, Room::kFromSystem);
+    const auto only = renderAll(first, voice);
+    CHECK(power(only, 2) > power(voice[0]) * SpatialRenderer::kHeadroom * SpatialRenderer::kHeadroom);
+    CHECK(power(only, 0) + power(only, 1) + power(only, 4) + power(only, 5) < 0.001 * power(only, 2));
+    CHECK(power(only, 3) == 0.0);
+    const auto heard = [&](const Mix& mix) {
+        const auto song = listen(backing, rate);
+        Scene scene = sceneOf(*song, evenShares(*song, mix));
+        scene.recipe.near = 0.0f;
+        scene.recipe.plain = false;
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kFromSystem);
+        return renderAll(renderer, backing);
+    };
+    const auto around = heard(kOnlyOther);
+    CHECK(behindIn(around, rate, 1.0, 5.0) > 0.45);
+    CHECK(power(around, 2) < 0.001 * power(around, 4));
+    const auto front = heard(kOnlyDrums);
+    CHECK(power(front, 4) + power(front, 5) < 0.001 * power(front, 0));
+    CHECK(power(front, 2) < 0.001 * power(front, 0));
+    return true;
+}
+
+/** 自己渲染时人声一个采样都不变，只差整体的余量和房间感。经过头部数据会偏向一边 */
+bool testVoiceReachesTheEarsAsRecorded() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    Stereo in = middleVoice(frames, rate);
+    for (float& value : in[1]) {
+        value *= 0.8f;
+    }
+    const auto song = listen(in, rate);
+    Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, kOnlyVoice)));
+    SpatialRenderer renderer(decode(scene), rate, 1024);
+    Taste taste;
+    taste.room = 0.0f;
+    renderer.season(taste);
+    const auto out = renderAll(renderer, in);
+    for (size_t i = 0; i < frames; ++i) {
+        CHECK(std::fabs(out[i * 2] - in[0][i] * SpatialRenderer::kHeadroom) < 1e-4f);
+        CHECK(std::fabs(out[i * 2 + 1] - in[1][i] * SpatialRenderer::kHeadroom) < 1e-4f);
+    }
+    return true;
+}
+
+/** 某个频率的声音，以 at 为时间零点 */
+std::complex<double> toneAt(const std::vector<float>& out, size_t ear, size_t at, double hz, double rate) {
+    constexpr size_t kAround = 400;
+    std::complex<double> sum = 0.0;
+    for (size_t i = at - kAround; i < at + kAround; ++i) {
+        const double time = (static_cast<double>(i) - static_cast<double>(at)) / rate;
+        sum += static_cast<double>(out[i * 2 + ear]) * std::polar(1.0, -2.0 * kPi * hz * time);
+    }
+    return sum;
+}
+
+/** 不补音色时，左边一声脉冲到两只耳朵就是量到的头部响应；左右对调是镜像，正中的两边一样。没分析过的歌也这样铺开 */
+bool testSoundsReachTheEarsLikeRealSpeakers() {
+    for (const double rate : {44100.0, 48000.0, 96000.0}) {
+        const auto frames = static_cast<size_t>(rate);
+        const size_t at = frames / 2;
+        const auto heard = [&](const std::shared_ptr<const SpatialMap>& map, float left, float right) {
+            Stereo in = silence(frames);
+            in[0][at] = left;
+            in[1][at] = right;
+            SpatialRenderer bare(rate, 1024, Room::kOwn);
+            SpatialRenderer placed(map, rate, 1024, Room::kOwn);
+            SpatialRenderer& renderer = map != nullptr ? placed : bare;
+            Taste taste;
+            taste.tone = 0.0f;
+            taste.open = 0.0f;
+            taste.room = 0.0f;
+            renderer.season(taste);
+            return renderAll(renderer, in);
+        };
+        for (const auto& map : {std::shared_ptr<const SpatialMap>(), flatMap(100)}) {
+            CHECK(SpatialRenderer(rate, 1024, Room::kOwn).channels() == SpatialRenderer::kEars);
+            const auto left = heard(map, 0.5f, 0.0f);
+            const auto right = heard(map, 0.0f, 0.5f);
+            const auto middle = heard(map, 0.25f, 0.25f);
+            CHECK(left.size() == frames * 2);
+            for (const double hz : {400.0, 900.0, 1700.0, 3100.0, 6300.0, 11000.0}) {
+                const ToEars ears = toEars(kFrontSpeaker, hz);
+                // 只有先后和强弱，没有音色：两只耳朵一共收到的和放出来的一样多
+                CHECK(std::fabs(std::norm(ears.close) + std::norm(ears.far) - 1.0f) < 1e-5f);
+                CHECK(std::norm(ears.close) > std::norm(ears.far));
+                const double scale = 0.5 * SpatialRenderer::kHeadroom;
+                CHECK(std::abs(toneAt(left, 0, at, hz, rate) - scale * std::complex<double>(ears.close)) < 0.02);
+                CHECK(std::abs(toneAt(left, 1, at, hz, rate) - scale * std::complex<double>(ears.far)) < 0.02);
+            }
+            for (size_t i = 0; i < frames; ++i) {
+                CHECK(std::fabs(left[i * 2] - right[i * 2 + 1]) < 1e-5f && std::fabs(left[i * 2 + 1] - right[i * 2]) < 1e-5f);
+                CHECK(std::fabs(middle[i * 2] - middle[i * 2 + 1]) < 1e-5f);
+            }
+        }
+    }
+    return true;
+}
+
+/** 盖在伴奏里的人声往上抬，盖过伴奏的往下压；没有人唱的歌不动 */
+bool testVoiceAndBackingAreBalanced() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 24);
+    const auto song = listen(add(middleVoice(frames, rate), wideBacking(frames, rate)), rate);
+    const auto mixOf = [](float voice) { return Mix{voice, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f - voice}; };
+    const auto balanceFor = [&](float voice) {
+        const Scene scene = sceneOf(*song, evenShares(*song, mixOf(voice)));
+        const auto [least, most] = std::minmax_element(scene.balance.begin(), scene.balance.end());
+        // 整首一样的占比，从头到尾也是一样的平衡
+        return *most - *least <= 1 ? static_cast<float>(*most - kBalanceMiddle) * kBalanceStep : 99.0f;
+    };
+    CHECK(balanceFor(0.0f) == 0.0f);
+    CHECK(balanceFor(0.05f) == 0.0f);
+    CHECK(balanceFor(0.12f) == 6.0f);
+    CHECK(std::fabs(balanceFor(0.4f) - 3.76f) < 0.2f);
+    // 正好比伴奏大 2 dB 的不动
+    CHECK(balanceFor(0.613f) == 0.0f);
+    CHECK(std::fabs(balanceFor(0.8f) + 4.0f) < 0.2f);
+    CHECK(balanceFor(0.97f) == -6.0f);
+
+    // 前半首伴奏厚，后半首薄：跟着走，但每一步都很小；没唱的尾巴慢慢回到整首的平均
+    std::vector<float> shares = evenShares(*song, mixOf(0.3f));
+    const size_t third = shares.size() / 3 / (kStems * kFineBands) * (kStems * kFineBands);
+    const std::vector<float> thin = evenShares(*song, mixOf(0.7f));
+    const std::vector<float> none = evenShares(*song, mixOf(0.0f));
+    std::copy(thin.begin() + static_cast<ptrdiff_t>(third), thin.begin() + static_cast<ptrdiff_t>(2 * third), shares.begin() + static_cast<ptrdiff_t>(third));
+    std::copy(none.begin() + static_cast<ptrdiff_t>(2 * third), none.end(), shares.begin() + static_cast<ptrdiff_t>(2 * third));
+    const Scene scene = sceneOf(*song, shares);
+    const size_t cells = scene.balance.size();
+    const auto at = [&](double part) { return (static_cast<float>(scene.balance[static_cast<size_t>(part * static_cast<double>(cells))]) - kBalanceMiddle) * kBalanceStep; };
+    CHECK(at(0.15) > at(0.5) + 3.5f);
+    CHECK(at(0.9) < at(0.15) && at(0.9) > at(0.5));
+    for (size_t cell = 1; cell < cells; ++cell) {
+        CHECK(std::abs(scene.balance[cell] - scene.balance[cell - 1]) <= 2);
+    }
+    CHECK(scene.voice[static_cast<size_t>(0.15 * static_cast<double>(cells))] == std::lround(0.3 * (kVoiceLevels - 1)));
+    CHECK(scene.voice[static_cast<size_t>(0.9 * static_cast<double>(cells))] == 0);
+    return true;
+}
+
+/** 抬人声就压伴奏，反过来也一样：两边的比例正好变这么多，总响度不变 */
+bool testBalanceKeepsTheLoudness() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    Stereo in = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        const double t = 2.0 * kPi * static_cast<double>(i) / rate;
+        // 1 kHz 是人声，3 kHz 是伴奏，一样响
+        in[0][i] = in[1][i] = static_cast<float>(0.15 * std::sin(1000.0 * t) + 0.15 * std::sin(3000.0 * t));
+    }
+    Scene scene;
+    const size_t cells = 130;
+    scene.middle.assign(cells, {});
+    for (auto& cell : scene.middle) {
+        for (int band = 0; band < kFineBands; ++band) {
+            cell[static_cast<size_t>(band)] = fineCentre(band) < 1800.0 ? kShareLevels - 1 : 0;
+        }
+    }
+    scene.around.assign(cells, {});
+    scene.behind.assign(cells, {});
+    scene.loud.assign(cells * kFramesPerCell, 0);
+    scene.voice.assign(cells, static_cast<uint8_t>(std::lround(0.5 * (kVoiceLevels - 1))));
+    const auto heard = [&](float stored, bool calibrate, float voice, Taste::Way way = Taste::Way::kPlaced) {
+        scene.balance.assign(cells, static_cast<uint8_t>(kBalanceMiddle + stored / kBalanceStep));
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kOwn);
+        Taste taste;
+        taste.way = way;
+        taste.calibrate = calibrate;
+        taste.voice = voice;
+        taste.open = taste.tone = 0.0f;
+        renderer.season(taste);
+        renderer.start(0.0);
+        const auto out = renderAll(renderer, in);
+        std::array<double, 2> tones{};
+        for (size_t tone = 0; tone < 2; ++tone) {
+            std::complex<double> sum = 0.0;
+            for (size_t i = frames / 2; i < frames / 2 + 44100; ++i) {
+                sum += static_cast<double>(out[i * 2]) * std::polar(1.0, -2.0 * kPi * (tone == 0 ? 1000.0 : 3000.0) * static_cast<double>(i) / rate);
+            }
+            tones[tone] = std::norm(sum);
+        }
+        return tones;
+    };
+    const auto before = heard(0.0f, true, 0.0f);
+    const auto apart = [&](const std::array<double, 2>& now) { return 10.0 * std::log10(now[0] / now[1] / (before[0] / before[1])); };
+    const auto whole = [&](const std::array<double, 2>& now) { return 10.0 * std::log10((now[0] / before[0] + now[1] / before[1]) / 2.0); };
+    for (const float balance : {-4.0f, 3.0f}) {
+        const auto now = heard(balance, true, 0.0f);
+        CHECK(std::fabs(apart(now) - balance) < 0.05);
+        CHECK(std::fabs(whole(now)) < 0.1);
+        // 自己调的加在上面；关掉自动平衡就只剩自己调的
+        CHECK(std::fabs(apart(heard(balance, true, 2.0f)) - balance - 2.0) < 0.05);
+        CHECK(std::fabs(apart(heard(balance, false, 2.0f)) - 2.0) < 0.05);
+        CHECK(std::fabs(whole(heard(balance, false, 6.0f))) < 0.1);
+        // 原样铺开就是不拆，平衡也不动它
+        CHECK(heard(balance, true, 6.0f, Taste::Way::kPlain) == heard(0.0f, false, 0.0f, Taste::Way::kPlain));
+    }
+    return true;
+}
+
+/** 六声道加起来有多响，单位 dB */
+double loudOf(const std::vector<float>& six) {
+    double sum = 0.0;
+    for (const float value : six) {
+        sum += static_cast<double>(value) * value;
+    }
+    return 10.0 * std::log10(sum);
+}
+
+/** 低音太轻或者高音太亮的歌往多数歌靠一半，最多 1.5 dB；本来就差不多的不动 */
+bool testOddToneIsPulledBack() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    const auto mixed = [&](double deep, double bright) {
+        Stereo out = silence(frames);
+        for (size_t i = 0; i < frames; ++i) {
+            const double t = 2.0 * kPi * static_cast<double>(i) / rate;
+            out[0][i] = out[1][i] = static_cast<float>(0.1 * std::sin(900.0 * t) + 0.1 * std::pow(10.0, deep / 20.0) * std::sin(100.0 * t) + 0.1 * std::pow(10.0, bright / 20.0) * std::sin(8000.0 * t));
+        }
+        return out;
+    };
+    const auto recipe = [&](double deep, double bright) {
+        const auto song = listen(mixed(deep, bright), rate);
+        return sceneOf(*song, evenShares(*song, kOnlyOther)).recipe;
+    };
+    const Recipe usual = recipe(1.0, -12.0);
+    CHECK(usual.low == 0.0f && usual.high == 0.0f);
+    const Recipe thin = recipe(-3.4, -12.0);
+    CHECK(std::fabs(thin.low - 1.0f) < 0.1f && thin.high == 0.0f);
+    const Recipe harsh = recipe(1.0, 0.0);
+    CHECK(harsh.low == 0.0f && harsh.high == -1.5f);
+    CHECK(recipe(12.0, -40.0).low == -1.5f);
+    CHECK(recipe(12.0, -40.0).high == 1.5f);
+    return true;
+}
+
+/** 本来就宽的歌要留一部分原来的样子，窄的全部摆开 */
+bool testWideSongsKeepSomeOfTheRecording() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const Stereo wide = wideBacking(frames, rate);
+    Stereo narrow = wide;
+    narrow[1] = narrow[0];
+    const auto nearFor = [&](const Stereo& in) {
+        const auto song = listen(in, rate);
+        return sceneOf(*song, evenShares(*song, kOnlyOther)).recipe.near;
+    };
+    CHECK(nearFor(narrow) == 0.0f);
+    CHECK(nearFor(wide) == 0.5f);
+    return true;
+}
+
+/** 乐器本来就很宽的歌用原曲的左右就好；人声和鼓有多宽不算，整首只判断一次 */
+bool testWideSongsAreLeftAsTheyAre() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const Stereo wide = wideBacking(frames, rate);
+    const auto mixed = [&](float shared) {
+        Stereo out = wide;
+        const float own = std::sqrt(1.0f - shared * shared);
+        for (size_t i = 0; i < frames; ++i) {
+            out[1][i] = shared * wide[0][i] + own * wide[1][i];
+        }
+        return out;
+    };
+    const auto plain = [&](const Stereo& in, const Mix& mix) {
+        const auto song = listen(in, rate);
+        return sceneOf(*song, evenShares(*song, mix)).recipe.plain;
+    };
+    CHECK(!plain(mixed(1.0f), kOnlyOther));
+    CHECK(!plain(mixed(0.55f), kOnlyOther));
+    CHECK(plain(mixed(0.25f), kOnlyOther));
+    CHECK(plain(wide, kOnlyOther));
+    CHECK(plain(silence(frames), kOnlyOther));
+    // 宽的是人声，乐器在中间，还是拆开摆；反过来就不拆
+    Stereo halves = mixed(1.0f);
+    std::copy_n(wide[1].begin(), frames / 2, halves[1].begin());
+    const auto song = listen(halves, rate);
+    const auto halfAndHalf = [&](const Mix& first, const Mix& second) {
+        std::vector<float> shares = evenShares(*song, first);
+        const std::vector<float> rest = evenShares(*song, second);
+        std::copy(rest.begin() + static_cast<ptrdiff_t>(rest.size() / 2), rest.end(), shares.begin() + static_cast<ptrdiff_t>(shares.size() / 2));
+        return sceneOf(*song, shares).recipe.plain;
+    };
+    CHECK(!halfAndHalf(kOnlyVoice, kOnlyOther));
+    CHECK(halfAndHalf(kOnlyOther, kOnlyVoice));
+    return true;
+}
+
+/** 自动时宽的歌原样铺开，窄的拆开摆；自己选了就照选的来，播放中途换也不断音 */
+bool testTheWayCanBeChosenWhilePlaying() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    const Stereo wide = wideBacking(frames, rate);
+    Stereo narrow = wide;
+    narrow[1] = narrow[0];
+    const auto behind = [&](const Stereo& in, Taste::Way way) {
+        const auto song = listen(in, rate);
+        SpatialRenderer renderer(decode(sceneOf(*song, evenShares(*song, kOnlyOther))), rate, 1024, Room::kFromSystem);
+        Taste taste;
+        taste.way = way;
+        renderer.season(taste);
+        renderer.start(0.0);
+        return behindIn(renderAll(renderer, in), rate, 1.0, 5.0);
+    };
+    CHECK(Taste{}.way == Taste::Way::kPlaced);
+    CHECK(behind(wide, Taste::Way::kAuto) == 0.0);
+    CHECK(behind(wide, Taste::Way::kPlaced) > 0.3);
+    CHECK(behind(narrow, Taste::Way::kAuto) > 0.3);
+    CHECK(behind(narrow, Taste::Way::kPlain) == 0.0);
+
+    SpatialRenderer renderer(mapOf(narrow, kOnlyOther), rate, 1024, Room::kFromSystem);
+    std::vector<float> out(frames * 6);
+    size_t got = 0;
+    for (size_t at = 0; at < frames;) {
+        Taste taste;
+        taste.way = at < frames / 2 ? Taste::Way::kPlaced : Taste::Way::kPlain;
+        renderer.season(taste);
+        at += static_cast<size_t>(renderer.push(&narrow[0][at], &narrow[1][at], static_cast<int>(std::min<size_t>(1024, frames - at))));
+        got += static_cast<size_t>(renderer.pull(&out[got * 6], renderer.available()));
+    }
+    CHECK(behindIn(out, rate, 1.0, 2.9) > 0.3);
+    CHECK(behindIn(out, rate, 4.0, 5.0) == 0.0);
+    double least = 1e9;
+    for (size_t at = 44100; at + 2048 < got; at += 2048) {
+        double sum = 0.0;
+        for (size_t i = at * 6; i < (at + 2048) * 6; ++i) {
+            sum += static_cast<double>(out[i]) * out[i];
+        }
+        least = std::min(least, sum);
+    }
+    CHECK(least > 0.0);
+    return true;
+}
+
+/** 几乎清唱的地方压人声，剩下的那一点伴奏最多只抬 3 dB */
+bool testFaintBackingIsNotBlownUp() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    Scene scene = onlyPlaces(sceneOf(*listen(wideBacking(frames, rate), rate), evenShares(*listen(wideBacking(frames, rate), rate), kOnlyOther)));
+    scene.voice.assign(scene.voice.size(), kVoiceLevels - 1);
+    const auto loud = [&](float voice) {
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kFromSystem);
+        Taste taste;
+        taste.voice = voice;
+        renderer.season(taste);
+        renderer.start(0.0);
+        return loudOf(renderAll(renderer, wideBacking(frames, rate)));
+    };
+    CHECK(std::fabs(loud(-2.0f) - loud(0.0f) - 2.0) < 0.05);
+    CHECK(std::fabs(loud(-6.0f) - loud(0.0f) - 3.0) < 0.05);
+    return true;
+}
+
+/** 放到一半才算好的摆法：慢慢换上，声音不断，换好以后和一开始就有的一样；只收一次 */
+bool testMapCanArriveWhilePlaying() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 8);
+    const Stereo in = add(middleVoice(frames, rate), wideBacking(frames, rate));
+    const auto map = mapOf(in, kHalfVoice);
+    for (const Room room : {Room::kFromSystem, Room::kOwn}) {
+        SpatialRenderer early(map, rate, 1024, room);
+        SpatialRenderer bare(rate, 1024, room);
+        SpatialRenderer late(rate, 1024, room);
+        const auto placed = renderAll(early, in);
+        const auto plain = renderAll(bare, in);
+        const auto channels = static_cast<size_t>(late.channels());
+        std::vector<float> out(frames * channels);
+        size_t got = 0;
+        const auto half = frames / 2 / 1024 * 1024;
+        for (size_t at = 0; at < frames;) {
+            if (at == half) {
+                CHECK(!late.place(nullptr));
+                CHECK(late.place(map));
+                CHECK(!late.place(map));
+            }
+            at += static_cast<size_t>(late.push(&in[0][at], &in[1][at], static_cast<int>(std::min<size_t>(1024, frames - at))));
+            got += static_cast<size_t>(late.pull(&out[got * channels], late.available()));
+        }
+        late.finish();
+        got += static_cast<size_t>(late.pull(&out[got * channels], static_cast<int>(frames - got)));
+        CHECK(got == frames);
+        const auto apart = [&](const std::vector<float>& other, double from, double to) {
+            double most = 0.0;
+            for (size_t i = static_cast<size_t>(from * rate) * channels; i < static_cast<size_t>(to * rate) * channels; ++i) {
+                most = std::max(most, std::fabs(static_cast<double>(out[i]) - other[i]));
+            }
+            return most;
+        };
+        CHECK(apart(plain, 0.0, 3.8) == 0.0);
+        CHECK(apart(placed, 5.5, 8.0) < 0.005);
+        CHECK(apart(plain, 5.5, 8.0) > 0.02);
+        // 换的那半秒里，相邻两个采样不会比平时跳得更多
+        const auto jump = [&](const std::vector<float>& one, double from, double to) {
+            double most = 0.0;
+            for (size_t i = (static_cast<size_t>(from * rate) + 1) * channels; i < static_cast<size_t>(to * rate) * channels; ++i) {
+                most = std::max(most, std::fabs(static_cast<double>(one[i]) - one[i - channels]));
+            }
+            return most;
+        };
+        CHECK(jump(out, 3.8, 5.0) <= 1.05 * std::max(jump(plain, 3.8, 5.0), jump(placed, 3.8, 5.0)));
+    }
+    return true;
+}
+
+/** 有人唱的时候身后少放一些，唱完慢慢放开，不会一下子跳过去 */
+bool testLessGoesBehindWhileSomeoneSings() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 24);
+    const Stereo mix = wideBacking(frames, rate);
+    const auto song = listen(mix, rate);
+    std::vector<float> shares = evenShares(*song, {0.3f, 0.0f, 0.0f, 0.0f, 0.0f, 0.7f});
+    const std::vector<float> rest = evenShares(*song, kOnlyOther);
+    std::copy(rest.begin() + static_cast<ptrdiff_t>(rest.size() / 2), rest.end(), shares.begin() + static_cast<ptrdiff_t>(shares.size() / 2));
+    SpatialRenderer renderer(decode(onlyPlaces(sceneOf(*song, shares))), rate, 1024, Room::kFromSystem);
     const auto out = renderAll(renderer, mix);
-    // 中置里主要是人声，环绕里有伴奏，低音声道是空的
-    CHECK(power(out, 2) > 0.5 * 2.0 * power(voice[0]) * SpatialRenderer::kHeadroom * SpatialRenderer::kHeadroom);
-    CHECK(power(out, 4) > 0.02 * power(backing[0]));
-    CHECK(power(out, 5) > 0.02 * power(backing[1]));
-    CHECK(power(out, 3) == 0.0);
-    // 只有人声时，前方和环绕几乎听不到
-    SpatialRenderer alone(mapOf(voice, voice), rate, 1024);
-    const auto only = renderAll(alone, voice);
-    CHECK(power(only, 0) + power(only, 1) + power(only, 4) + power(only, 5) < 0.1 * power(only, 2));
+    const double sung = behindIn(out, rate, 2.0, 9.0);
+    const double free = behindIn(out, rate, 15.0, 22.0);
+    CHECK(sung > 0.05 && sung < 0.28);
+    CHECK(free > 0.45 && free < 0.68);
+    // 换段的时候不会冲过头再回来
+    for (double at = 9.0; at < 15.0; at += 0.5) {
+        CHECK(behindIn(out, rate, at, at + 0.5) < free + 0.1);
+    }
+    return true;
+}
+
+/** 站在正中的主奏留在前面，散在两边的先去身后 */
+bool testCentredLeadsStayInFront() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 8);
+    const Stereo wide = wideBacking(frames, rate);
+    Stereo lead = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        lead[0][i] = lead[1][i] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / rate));
+    }
+    const auto song = listen(add(lead, wide), rate);
+    const Scene scene = sceneOf(*song, evenShares(*song, {0.1f, 0.3f, 0.0f, 0.0f, 0.0f, 0.6f}));
+    const auto bandAt = [](double hz) {
+        int band = 0;
+        while (fineEdges()[static_cast<size_t>(band + 1)] < hz) {
+            ++band;
+        }
+        return static_cast<size_t>(band);
+    };
+    const size_t cell = scene.behind.size() / 2;
+    CHECK(scene.behind[cell][bandAt(1000.0)] < scene.behind[cell][bandAt(2500.0)]);
+    CHECK(scene.behind[cell][bandAt(1000.0)] < scene.behind[cell][bandAt(600.0)]);
+    return true;
+}
+
+/** 左右一样的乐器要散到两边；本来就互不相干的不用，散开前后一样响 */
+bool testNarrowInstrumentsAreSpread() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    const Stereo wide = wideBacking(frames, rate);
+    Stereo narrow = wide;
+    narrow[1] = narrow[0];
+    const auto recipe = [&](const Stereo& in, const Mix& mix) {
+        const auto song = listen(in, rate);
+        return sceneOf(*song, evenShares(*song, mix)).recipe;
+    };
+    CHECK(std::fabs(recipe(narrow, kOnlyOther).openAround - 7.0f) < 0.01f);
+    CHECK(std::fabs(recipe(narrow, kOnlyDrums).openFront - 3.5f) < 0.01f);
+    CHECK(recipe(narrow, kOnlyDrums).openAround == 0.0f);
+    CHECK(recipe(wide, kOnlyOther).openAround < 0.5f);
+    const auto apart = [&](float open) {
+        SpatialRenderer renderer(mapOf(narrow, kOnlyOther), rate, 1024, Room::kFromSystem);
+        Taste taste;
+        taste.open = open;
+        renderer.season(taste);
+        const auto out = renderAll(renderer, narrow);
+        double different = 0.0;
+        double all = 0.0;
+        for (size_t i = 6 * 4096; i < out.size(); i += 6) {
+            different += std::pow(out[i] - out[i + 1], 2.0) + std::pow(out[i + 4] - out[i + 5], 2.0);
+            all += std::pow(out[i], 2.0) + std::pow(out[i + 1], 2.0) + std::pow(out[i + 4], 2.0) + std::pow(out[i + 5], 2.0);
+        }
+        return different / all;
+    };
+    CHECK(apart(0.0f) < 1e-9);
+    CHECK(apart(1.0f) > 0.1);
+    CHECK(apart(2.0f) > 1.5 * apart(1.0f));
+    return true;
+}
+
+/** 个人设置各管各的，改了马上生效，乱填也不会出怪声 */
+bool testEveryoneCanSeasonToTaste() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    const Stereo voice = middleVoice(frames, rate);
+    const Stereo backing = wideBacking(frames, rate);
+    const auto heard = [&](const Stereo& in, const Mix& mix, const auto& change) {
+        SpatialRenderer renderer(mapOf(in, mix), rate, 1024, Room::kFromSystem);
+        Taste taste;
+        taste.way = Taste::Way::kPlaced;
+        change(taste);
+        renderer.season(taste);
+        renderer.start(0.0);
+        return renderAll(renderer, in);
+    };
+    const auto usual = [](Taste&) {};
+    const auto sung = heard(voice, kOnlyVoice, usual);
+    const auto asRecorded = heard(voice, kOnlyVoice, [](Taste& taste) { taste.centre = 0.0f; });
+    CHECK(power(sung, 2) > power(sung, 0));
+    CHECK(power(asRecorded, 2) < 1e-6 * power(asRecorded, 0));
+    const auto played = heard(backing, kOnlyOther, usual);
+    const auto front = heard(backing, kOnlyOther, [](Taste& taste) { taste.behind = 0.0f; });
+    const auto deeper = heard(backing, kOnlyOther, [](Taste& taste) { taste.behind = 1.4f; });
+    CHECK(power(front, 4) + power(front, 5) == 0.0);
+    CHECK(behindIn(deeper, rate, 1.0, 5.0) > 1.1 * behindIn(played, rate, 1.0, 5.0));
+    const auto drums = heard(backing, kOnlyDrums, [](Taste& taste) { taste.drumsBehind = 0.5f; });
+    CHECK(behindIn(drums, rate, 1.0, 5.0) > 0.3);
+    CHECK(behindIn(heard(backing, kOnlyDrums, usual), rate, 1.0, 5.0) == 0.0);
+    const auto right = heard(backing, kOnlyDrums, [](Taste& taste) { taste.balance = 6.0f; });
+    CHECK(power(right, 1) / power(right, 0) > 3.5 * power(backing[1]) / power(backing[0]));
+
+    Taste wild;
+    wild.voice = std::numeric_limits<float>::quiet_NaN();
+    wild.behind = std::numeric_limits<float>::infinity();
+    wild.drumsBehind = -3.0f;
+    wild.balance = 90.0f;
+    const Taste tame = wild.sane();
+    CHECK(tame.voice == 0.0f && tame.behind == 1.0f && tame.drumsBehind == 0.0f && tame.balance == 6.0f);
+    CHECK(Taste{} == Taste{}.sane());
+    CHECK(!(wild == tame));
+    return true;
+}
+
+/** 每种声音的强弱只动它自己。原样铺开时一点都不拆，只有整首的低音高音管用 */
+bool testEachSoundHasItsOwnStrength() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 5);
+    const Stereo in = wideBacking(frames, rate);
+    Stereo deep = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        deep[0][i] = deep[1][i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 60.0 * static_cast<double>(i) / rate));
+    }
+    const auto louder = [&](const Stereo& source, const Mix& mix, Taste::Way way, float Taste::*strength) {
+        const auto map = mapOf(source, mix);
+        double loud[2];
+        for (const int turn : {0, 1}) {
+            SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
+            Taste taste;
+            taste.way = way;
+            taste.*strength = turn == 0 ? 0.0f : -5.0f;
+            renderer.season(taste);
+            renderer.start(0.0);
+            loud[turn] = loudOf(renderAll(renderer, source));
+        }
+        return loud[0] - loud[1];
+    };
+    for (const Taste::Way way : {Taste::Way::kPlaced, Taste::Way::kPlain}) {
+        const std::array<std::pair<Mix, float Taste::*>, 3> sounds{{{kOnlyVoice, &Taste::voice}, {kOnlyDrums, &Taste::drums}, {kOnlyOther, &Taste::others}}};
+        const bool placed = way == Taste::Way::kPlaced;
+        for (const auto& [mix, own] : sounds) {
+            for (const auto& [ignored, strength] : sounds) {
+                const double change = louder(in, mix, way, strength);
+                // 250 Hz 以下的乐器和鼓放在一起，跟着鼓变。只有人声时没有伴奏可以压，人声也就不动
+                CHECK(!placed ? change == 0.0 : strength == own && own != &Taste::voice ? change > 4.0 : std::fabs(change) < 0.4);
+            }
+        }
+        const double bass = louder(deep, {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, way, &Taste::bass);
+        CHECK(placed ? bass > 4.5 : bass == 0.0);
+        CHECK(louder(deep, {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, way, &Taste::voice) < 0.1);
+        CHECK(louder(deep, kOnlyOther, way, &Taste::low) > 4.0);
+        CHECK(louder(deep, kOnlyOther, way, &Taste::high) < 0.1);
+    }
+    return true;
+}
+
+/** 没有摆法数据时左右原样放在前面，只补音色；不补的时候就是原曲 */
+bool testPlainSpreadKeepsTheRecording() {
+    const double rate = 48000.0;
+    const Stereo in = add(middleVoice(static_cast<size_t>(rate * 3), rate), wideBacking(static_cast<size_t>(rate * 3), rate));
+    for (const float tone : {1.0f, 0.0f}) {
+        SpatialRenderer renderer(rate, 1024, Room::kFromSystem);
+        CHECK(renderer.valid());
+        Taste taste;
+        taste.tone = tone;
+        taste.behind = 2.0f;
+        taste.drumsBehind = 1.0f;
+        taste.voice = 6.0f;
+        renderer.season(taste);
+        const auto out = renderAll(renderer, in);
+        CHECK(out.size() == in[0].size() * 6);
+        CHECK(renderer.fits());
+        double changed = 0.0;
+        for (size_t i = 0; i < in[0].size(); ++i) {
+            CHECK(out[i * 6 + 2] == 0.0f && out[i * 6 + 3] == 0.0f && out[i * 6 + 4] == 0.0f && out[i * 6 + 5] == 0.0f);
+            for (size_t side = 0; side < 2; ++side) {
+                changed = std::max(changed, std::fabs(static_cast<double>(out[i * 6 + side]) - in[side][i] * SpatialRenderer::kHeadroom));
+            }
+        }
+        CHECK(tone > 0.0f ? changed > 0.01 : changed < 1e-4);
+    }
+    return true;
+}
+
+/** 自己渲染时每种声音都带一点房间感，不然听着在脑袋里：两只耳朵听到的不一样，比直达声小得多，能调能关 */
+bool testEverySoundHasABitOfRoom() {
+    const double rate = 44100.0;
+    Stereo click = silence(30000);
+    click[0][15000] = click[1][15000] = 0.5f;
+    const auto heard = [&](const std::shared_ptr<const SpatialMap>& map, float amount) {
+        SpatialRenderer bare(rate, 1024, Room::kOwn);
+        SpatialRenderer placed(map, rate, 1024, Room::kOwn);
+        SpatialRenderer& renderer = map != nullptr ? placed : bare;
+        Taste taste;
+        taste.room = amount;
+        taste.open = 0.0f;
+        renderer.season(taste);
+        renderer.start(0.0);
+        return renderAll(renderer, click);
+    };
+    Scene scene;
+    scene.around.assign(20, {});
+    scene.behind.assign(20, {});
+    scene.loud.assign(40, 0);
+    const auto filled = [&](uint8_t middle) {
+        scene.middle.assign(20, {});
+        for (auto& cell : scene.middle) {
+            cell.fill(middle);
+        }
+        return decode(scene);
+    };
+    for (const auto& map : {filled(kShareLevels - 1), filled(0), std::shared_ptr<const SpatialMap>()}) {
+        const auto dry = heard(map, 0.0f);
+        const auto usual = heard(map, 1.0f);
+        const auto most = heard(map, 2.0f);
+        double direct = 0.0;
+        double left = 0.0;
+        double right = 0.0;
+        double both = 0.0;
+        double loudest = 0.0;
+        double late = 0.0;
+        for (size_t i = 0; i < click[0].size(); ++i) {
+            const double l = usual[i * 2] - dry[i * 2];
+            const double r = usual[i * 2 + 1] - dry[i * 2 + 1];
+            direct += dry[i * 2] * dry[i * 2] + dry[i * 2 + 1] * dry[i * 2 + 1];
+            left += l * l;
+            right += r * r;
+            both += l * r;
+            loudest += std::pow(most[i * 2] - dry[i * 2], 2.0) + std::pow(most[i * 2 + 1] - dry[i * 2 + 1], 2.0);
+            late += i > 15000 + 4300 ? l * l + r * r : 0.0;
+        }
+        const double level = 10.0 * std::log10((left + right) / direct);
+        // 一声脉冲大半在 7 kHz 以上，那里墙会吸掉
+        CHECK(level > -27.0 && level < -18.0);
+        CHECK(std::fabs(10.0 * std::log10(loudest / (left + right)) - 6.0) < 0.1);
+        CHECK(std::fabs(10.0 * std::log10(left / right)) < 1.5);
+        CHECK(std::fabs(both) < 0.5 * std::sqrt(left * right));
+        CHECK(late < 1e-3 * (left + right));
+    }
+    return true;
+}
+
+/** 人声直接送、乐器从侧面绕，两样混在一个频率里也不能互相抵消，不然 4 到 5 kHz 会塌下去 */
+bool testMixedSoundsDoNotCancel() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 8);
+    Random random(31);
+    Stereo in = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        const float both = 0.1f * random.noise();
+        for (auto& channel : in) {
+            channel[i] = both + 0.03f * random.noise();
+        }
+    }
+    const auto song = listen(in, rate);
+    for (const Mix& mix : {Mix{0.5f, 0.5f}, kHalfVoice}) {
+        Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, mix)));
+        scene.recipe.openFront = scene.recipe.openAround = 0.0f;
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kOwn);
+        Taste taste;
+        taste.room = 0.0f;
+        renderer.season(taste);
+        const auto after = atTheEars(renderAll(renderer, in), rate, Room::kOwn);
+        std::vector<float> same(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            same[i * 2] = in[0][i] * SpatialRenderer::kHeadroom;
+            same[i * 2 + 1] = in[1][i] * SpatialRenderer::kHeadroom;
+        }
+        const auto before = atTheEars(same, rate, Room::kOwn);
+        const auto change = [&](double from, double to) {
+            double now = 0.0;
+            double then = 0.0;
+            for (int group = 0; group < kGroups; ++group) {
+                if (groupCentre(group) >= from && groupCentre(group) < to) {
+                    now += after[static_cast<size_t>(group)];
+                    then += before[static_cast<size_t>(group)];
+                }
+            }
+            return 10.0 * std::log10(now / then);
+        };
+        CHECK(change(3500.0, 6000.0) > change(600.0, 1500.0) - 1.0);
+        CHECK(change(3500.0, 6000.0) > -1.0);
+    }
+    return true;
+}
+
+/** 系统自己会加房间感时不再加一层 */
+bool testRoomCanBeLeftToTheSystem() {
+    const double rate = 44100.0;
+    Stereo click = silence(30000);
+    click[0][15000] = 0.5f;
+    Scene scene;
+    scene.recipe.room = -6.0f;
+    scene.middle.assign(20, {});
+    scene.around.assign(20, {});
+    for (auto& cell : scene.around) {
+        cell.fill(kShareLevels - 1);
+    }
+    scene.behind = scene.around;
+    scene.loud.assign(40, 0);
+    const auto map = decode(scene);
+    const auto late = [&](Room room) {
+        SpatialRenderer renderer(map, rate, 1024, room);
+        const auto out = renderAll(renderer, click);
+        const auto channels = static_cast<size_t>(renderer.channels());
+        double sum = 0.0;
+        for (size_t i = 15000 + 400; i < 15000 + 1100; ++i) {
+            for (size_t channel = 0; channel < channels; ++channel) {
+                sum += std::fabs(out[i * channels + channel]);
+            }
+        }
+        return sum;
+    };
+    CHECK(late(Room::kOwn) > 20.0 * late(Room::kFromSystem));
     return true;
 }
 
 bool testAnalysisDoesNotDependOnTheRate() {
-    std::array<std::shared_ptr<const SpatialMap>, 2> maps;
+    std::array<std::unique_ptr<SpatialSong>, 2> songs;
     const std::array<double, 2> rates{44100.0, 48000.0};
     for (size_t i = 0; i < rates.size(); ++i) {
-        const auto frames = static_cast<size_t>(rates[i] * 20);
-        const Stereo voice = middleVoice(frames, rates[i]);
-        maps[i] = mapOf(voice, voice, rates[i]);
-        CHECK(maps[i] != nullptr);
+        songs[i] = listen(middleVoice(static_cast<size_t>(rates[i] * 20), rates[i]), rates[i]);
     }
-    CHECK(std::abs(maps[0]->frames() - maps[1]->frames()) <= 1);
+    CHECK(std::abs(songs[0]->cells() - songs[1]->cells()) <= 1);
     int apart = 0;
-    const int frames = std::min(maps[0]->frames(), maps[1]->frames());
-    for (int at = 0; at < frames; ++at) {
-        apart += std::fabs(maps[0]->loudness(at) - maps[1]->loudness(at)) > kLoudStep ? 1 : 0;
+    const size_t frames = std::min(songs[0]->loudness().size(), songs[1]->loudness().size());
+    for (size_t at = 0; at < frames; ++at) {
+        apart += std::fabs(songs[0]->loudness()[at] - songs[1]->loudness()[at]) > kLoudStep ? 1 : 0;
     }
     // 间隔要是按整数个采样累加，20 秒后会差出 4 格
-    CHECK(apart < frames / 50);
-    CHECK(!SpatialAnalyzer(0.0).valid());
+    CHECK(apart < static_cast<int>(frames) / 50);
+    const SharesNet none;
+    CHECK(!SpatialAnalyzer(0.0, none, 1).valid());
+    CHECK(!SpatialAnalyzer(44100.0, none, 0).valid());
+    return true;
+}
+
+/** 能用的窗口长度只有几种，不会正好是 93 毫秒。量的时刻仍然要和 44.1 kHz 时一样，不然摆位会早一点或晚一点 */
+bool testEveryRateLooksAtTheSameMoment() {
+    for (const double rate : {8000.0, 11025.0, 16000.0, 22050.0, 24000.0, 32000.0, 44100.0, 48000.0, 96000.0}) {
+        const auto frames = static_cast<size_t>(rate * 4);
+        Stereo click = silence(frames);
+        // 2 秒处响 10 毫秒
+        for (size_t i = 0; i < static_cast<size_t>(rate / 100); ++i) {
+            click[0][static_cast<size_t>(rate * 2) + i] = click[1][static_cast<size_t>(rate * 2) + i] = 0.5f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / rate));
+        }
+        const auto song = listen(click, rate);
+        double sum = 0.0;
+        double at = 0.0;
+        for (size_t i = 0; i < song->loudness().size(); ++i) {
+            const double power = std::pow(10.0, song->loudness()[i] / 10.0);
+            sum += power;
+            at += power * (static_cast<double>(i) + kFrameDelay) * kFrameSeconds;
+        }
+        CHECK(std::fabs(at / sum - 2.005) < 0.002);
+    }
+    return true;
+}
+
+/** 补静音时一次补太多，格数停不到偶数上，就会一直补下去。什么长度都要能停 */
+bool testEveryLengthEnds() {
+    for (int frames = 1; frames < 21000; frames += 509) {
+        const Stereo in = wideBacking(static_cast<size_t>(frames), 44100.0);
+        for (const double rate : {44100.0, 48000.0}) {
+            const auto song = listen(in, rate);
+            const double hop = 1024.0 * rate / 44100.0;
+            CHECK(song->loudness().size() == static_cast<size_t>(song->cells()) * kFramesPerCell);
+            CHECK(song->cells() * kFramesPerCell * hop >= frames - 1);
+            CHECK(song->cells() * kFramesPerCell * hop < frames + 2.0 * hop + 1.0);
+        }
+    }
+    return true;
+}
+
+/** 权重按固定的规则编出来，只看算得对不对，不看分得准不准 */
+std::vector<float> madeUpWeights(int width, int depth) {
+    Random random(77);
+    std::vector<float> weights(SharesNet::weightCount(width, depth));
+    for (float& value : weights) {
+        value = random.noise() * 0.08f;
+    }
+    return weights;
+}
+
+/** 和导出工具同样的写法 */
+std::vector<uint8_t> packed(const std::vector<float>& weights, int width, int depth) {
+    std::vector<uint8_t> out{'N', 'S', 'N', '1'};
+    const auto put32 = [&](size_t at, uint32_t value) {
+        out.resize(std::max(out.size(), at + 4));
+        for (size_t i = 0; i < 4; ++i) {
+            out[at + i] = static_cast<uint8_t>(value >> (8 * i));
+        }
+    };
+    put32(4, static_cast<uint32_t>(width));
+    put32(8, static_cast<uint32_t>(depth));
+    put32(12, 0);
+    size_t from = 0;
+    for (const size_t count : SharesNet::tensorSizes(width, depth)) {
+        for (size_t at = 0; at < count; at += 64) {
+            const size_t end = std::min(count, at + 64);
+            float most = 0.0f;
+            for (size_t i = at; i < end; ++i) {
+                most = std::max(most, std::fabs(weights[from + i]));
+            }
+            const float scale = most / 127.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &scale, sizeof bits);
+            put32(out.size(), bits);
+            for (size_t i = at; i < end; ++i) {
+                out.push_back(static_cast<uint8_t>(static_cast<int8_t>(scale > 0.0f ? std::lround(weights[from + i] / scale) : 0)));
+            }
+        }
+        from += count;
+    }
+    uint32_t a = 1;
+    uint32_t b = 0;
+    for (size_t i = 16; i < out.size(); ++i) {
+        a = (a + out[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    put32(12, b << 16 | a);
+    return out;
+}
+
+bool testWeightFileIsChecked() {
+    const auto weights = madeUpWeights(16, 2);
+    const auto good = packed(weights, 16, 2);
+    SharesNet direct;
+    SharesNet read;
+    CHECK(direct.load(weights.data(), weights.size(), 16, 2));
+    CHECK(read.load(good.data(), good.size()));
+    const auto song = listen(wideBacking(44100 * 4, 44100.0), 44100.0);
+    const auto go = [] { return true; };
+    const auto want = song->shares(direct, 0, song->cells(), 1, go);
+    const auto got = song->shares(read, 0, song->cells(), 1, go);
+    for (size_t i = 0; i < want.size(); ++i) {
+        CHECK(std::fabs(want[i] - got[i]) < 0.02f);
+    }
+    SharesNet none;
+    CHECK(!none.load(nullptr, 0));
+    for (size_t size = 0; size < good.size(); size += 997) {
+        CHECK(!none.load(good.data(), size));
+    }
+    for (size_t at = 0; at < good.size(); at += at < 16 ? 1 : 991) {
+        auto bad = good;
+        bad[at] ^= 0x04;
+        CHECK(!none.load(bad.data(), bad.size()));
+    }
+    return true;
+}
+
+bool testNetworkSplitsIntoShares() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(!net.load(weights.data(), weights.size() - 1, 16, 2));
+    CHECK(!net.load(weights.data(), weights.size(), 16, 3));
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const auto song = listen(wideBacking(44100 * 30, 44100.0), 44100.0);
+    const auto go = [] { return true; };
+    const auto one = song->shares(net, 0, song->cells(), 1, go);
+    CHECK(one.size() == static_cast<size_t>(song->cells()) * SharesNet::kStems * kFineBands);
+    CHECK(one == song->shares(net, 0, song->cells(), 3, go));
+    float least = 1.0f;
+    float most = 0.0f;
+    for (int cell = 0; cell < song->cells(); ++cell) {
+        for (int band = 0; band < kFineBands; ++band) {
+            float sum = 0.0f;
+            for (int stem = 0; stem < SharesNet::kStems; ++stem) {
+                const float share = one[(static_cast<size_t>(cell) * SharesNet::kStems + static_cast<size_t>(stem)) * kFineBands + static_cast<size_t>(band)];
+                sum += share;
+                least = std::min(least, share);
+                most = std::max(most, share);
+            }
+            CHECK(std::fabs(sum - 1.0f) < 1e-4f);
+        }
+    }
+    CHECK(least >= 0.0f && most > least);
+    // 说停就停：一条线也好，活都被别的线领走也好
+    for (const int lanes : {1, 4}) {
+        for (const int last : {1, 2}) {
+            int asked = 0;
+            const bool stopped = song->shares(net, 0, song->cells(), lanes, [&] { return ++asked < last; }).empty();
+            CHECK(stopped == (asked == last));
+            CHECK(asked == last || lanes > 1);
+        }
+    }
+    return true;
+}
+
+/** 边喂边算边丢，和整首听完再算一模一样 */
+bool testAnalysisInPiecesIsTheSame() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const auto go = [] { return true; };
+    for (const int frames : {44100 * 75, 44100 * 41 + 77, 44100 * 2}) {
+        const Stereo in = add(middleVoice(static_cast<size_t>(frames), 44100.0), wideBacking(static_cast<size_t>(frames), 44100.0));
+        const auto song = listen(in, 44100.0);
+        const auto want = sceneOf(*song, song->shares(net, 0, song->cells(), 1, go)).encode();
+        CHECK(!want.empty());
+        for (const auto& [lanes, step] : {std::pair{1, 5000}, std::pair{3, 4096}, std::pair{2, frames}}) {
+            SpatialAnalyzer analyzer(44100.0, net, lanes);
+            for (int at = 0; at < frames; at += step) {
+                analyzer.push(&in[0][at], &in[1][at], std::min(step, frames - at));
+            }
+            CHECK(analyzer.finish(go) == want);
+        }
+    }
+    return true;
+}
+
+/** 说了可以算的那些格，后面再来什么都不会变；说早了，前后文不够，算出来就不一样 */
+bool testSettledCellsNeverChange() {
+    const auto weights = madeUpWeights(64, 8);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 64, 8));
+    const auto go = [] { return true; };
+    const int frames = 44100 * 24;
+    const Stereo in = add(middleVoice(static_cast<size_t>(frames), 44100.0), wideBacking(static_cast<size_t>(frames), 44100.0));
+    SpatialSong song(44100.0);
+    int fed = 0;
+    while (song.settled() < SpatialSong::kPiece) {
+        song.push(&in[0][fed], &in[1][fed], 1000);
+        fed += 1000;
+    }
+    const auto early = song.shares(net, 0, SpatialSong::kPiece, 1, go);
+    song.push(&in[0][fed], &in[1][fed], frames - fed);
+    song.finish();
+    CHECK(song.settled() == song.cells());
+    CHECK(early == song.shares(net, 0, SpatialSong::kPiece, 1, go));
+    return true;
+}
+
+/** 歌长了四倍，占的内存几乎不变 */
+bool testLongSongsNeedNoMoreMemory() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const Stereo in = wideBacking(44100 * 10, 44100.0);
+    std::array<long, 2> peaks{};
+    for (size_t i = 0; i < peaks.size(); ++i) {
+        const long before = heldBytes.load();
+        peakBytes = before;
+        SpatialAnalyzer analyzer(44100.0, net, 2);
+        for (int part = 0; part < (i == 0 ? 15 : 60); ++part) {
+            analyzer.push(in[0].data(), in[1].data(), 44100 * 10);
+        }
+        CHECK(!analyzer.finish([] { return true; }).empty());
+        peaks[i] = peakBytes.load() - before;
+    }
+    // 摆法和响度本身每分钟约 0.3 MB，扩容时新旧两份同时在，最多三倍
+    CHECK(peaks[1] - peaks[0] < 7'000'000);
+    CHECK(peaks[1] < 32'000'000);
+    return true;
+}
+
+/** 别的线程里内存不够，要回到调用的线程上报告，不能让整个应用退出 */
+bool testRunningOutOfMemoryIsReported() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const auto song = listen(wideBacking(44100 * 60, 44100.0), 44100.0);
+    for (const long allowed : {0l, 1l, 2l}) {
+        // 先停一下，让别的线程一定领到活
+        const auto slow = [] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return true;
+        };
+        bool reported = false;
+        allocationsLeft = allowed;
+        try {
+            song->shares(net, 0, song->cells(), 3, slow);
+        } catch (const std::bad_alloc&) {
+            reported = true;
+        }
+        allocationsLeft = -1;
+        CHECK(reported);
+    }
+    return true;
+}
+
+/** 坏掉的采样只当成静音，前后的声音和整首的分析都不受影响 */
+bool testBrokenSamplesActLikeSilence() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const int frames = 44100 * 6;
+    std::array<Stereo, 2> songs;
+    songs[0] = songs[1] = add(middleVoice(static_cast<size_t>(frames), 44100.0), wideBacking(static_cast<size_t>(frames), 44100.0));
+    const std::array<float, 4> broken{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), 1e30f};
+    for (size_t i = 0; i < broken.size(); ++i) {
+        songs[0][i % 2][44100 * (i + 1)] = 0.0f;
+        songs[1][i % 2][44100 * (i + 1)] = broken[i];
+    }
+    std::array<std::vector<uint8_t>, 2> maps;
+    std::array<std::vector<float>, 2> sounds;
+    for (size_t i = 0; i < songs.size(); ++i) {
+        SpatialAnalyzer analyzer(44100.0, net, 1);
+        analyzer.push(songs[i][0].data(), songs[i][1].data(), frames);
+        maps[i] = analyzer.finish([] { return true; });
+        const auto map = SpatialMap::decode(maps[i].data(), maps[i].size());
+        CHECK(map != nullptr);
+        SpatialRenderer renderer(map, 44100.0, 1024);
+        sounds[i] = renderAll(renderer, songs[i]);
+    }
+    CHECK(maps[0] == maps[1]);
+    CHECK(sounds[0] == sounds[1]);
     return true;
 }
 
 bool testOddInputsStayHarmless() {
+    const auto weights = madeUpWeights(16, 2);
+    SharesNet net;
+    CHECK(net.load(weights.data(), weights.size(), 16, 2));
+    const auto go = [] { return true; };
     const Stereo nothing = silence(30000);
-    SpatialAnalyzer quiet(44100.0);
-    const auto data = analyze(quiet, nothing, nothing);
-    CHECK(quiet.quality().keepsTheSong());
+    SpatialAnalyzer quiet(44100.0, net, 1);
+    quiet.push(nothing[0].data(), nothing[1].data(), 30000);
+    const auto data = quiet.finish(go);
     const auto map = SpatialMap::decode(data.data(), data.size());
     CHECK(map != nullptr);
+    CHECK(map->recipe().plain);
     SpatialRenderer renderer(map, 44100.0, 1024);
     for (const float value : renderAll(renderer, nothing)) {
         CHECK(value == 0.0f);
     }
-    SpatialAnalyzer empty(44100.0);
-    CHECK(empty.finish().empty());
-    SpatialAnalyzer tiny(44100.0);
+    SpatialAnalyzer empty(44100.0, net, 1);
+    CHECK(empty.finish(go).empty());
+    SpatialAnalyzer stopped(44100.0, net, 2);
+    stopped.push(nothing[0].data(), nothing[1].data(), 30000);
+    CHECK(stopped.finish([] { return false; }).empty());
+    // 最后一段算完才说停，也不能交出结果
+    SpatialAnalyzer late(44100.0, net, 1);
+    late.push(nothing[0].data(), nothing[1].data(), 30000);
+    int asked = 0;
+    CHECK(late.finish([&] { return ++asked < 3; }).empty());
+    CHECK(asked == 3);
+    SpatialAnalyzer tiny(44100.0, net, 1);
     const Stereo few = wideBacking(10, 44100.0);
-    const auto little = analyze(tiny, few, few);
+    tiny.push(few[0].data(), few[1].data(), 10);
+    const auto little = tiny.finish(go);
     CHECK(SpatialMap::decode(little.data(), little.size()) != nullptr);
     CHECK(!SpatialRenderer(nullptr, 44100.0, 1024).valid());
     CHECK(!SpatialRenderer(map, 0.0, 1024).valid());
@@ -445,15 +1700,18 @@ bool testLoudSongNeverClips() {
             value = std::clamp(value * 9.0f, -1.0f, 1.0f);
         }
     }
-    SpatialRenderer renderer(mapOf(voice, voice), rate, 1024);
-    const auto out = renderAll(renderer, voice);
-    float peak = 0.0f;
-    for (const float value : out) {
-        peak = std::max(peak, std::fabs(value));
+    for (const Room room : {Room::kFromSystem, Room::kOwn}) {
+        SpatialRenderer renderer(mapOf(voice, kOnlyVoice), rate, 1024, room);
+        const auto out = renderAll(renderer, voice);
+        float peak = 0.0f;
+        for (const float value : out) {
+            peak = std::max(peak, std::fabs(value));
+        }
+        // 左右合到中置才会超，各走各的本来就有余量
+        CHECK(room == Room::kOwn || renderer.lowestGain() < 1.0f);
+        CHECK(peak <= SpatialLimiter::kCeiling + 0.02f);
+        CHECK(peak > 0.7f);
     }
-    CHECK(renderer.lowestGain() < 1.0f);
-    CHECK(peak <= SpatialLimiter::kCeiling + 0.02f);
-    CHECK(peak > 0.7f);
     return true;
 }
 
@@ -462,7 +1720,7 @@ bool testFindsTheTimeShift() {
     const auto frames = static_cast<size_t>(rate * 12);
     const Stereo voice = middleVoice(frames, rate);
     const Stereo mix = add(voice, wideBacking(frames, rate));
-    const auto map = mapOf(mix, voice);
+    const auto map = mapOf(mix, kHalfVoice);
     for (const int delay : {-3000, 0, 2205, 5000}) {
         // delay 大于 0：正在放的这份开头多了这么多静音
         Stereo playing = silence(frames);
@@ -480,21 +1738,67 @@ bool testFindsTheTimeShift() {
     return true;
 }
 
+/** 正好错开 8 格也要认得：那是能找到的最边上，没有左右邻居可以比 */
+bool testFindsTheFarthestShift() {
+    Random random(21);
+    const auto map = decode(randomScene(random, 400));
+    for (const int lag : {-8, -7, 7, 8}) {
+        SpatialAlignment alignment;
+        for (int frame = 20; frame < 400; ++frame) {
+            alignment.add(*map, frame, map->loudness(frame + lag));
+        }
+        CHECK(alignment.matches());
+        CHECK(std::fabs(alignment.shift() - lag) < 0.5);
+    }
+    return true;
+}
+
+/** 存得下的一定读得回来，太长的当场就说不行 */
+bool testLengthLimitIsShared() {
+    Scene scene;
+    for (const int cells : {kMaxCells, kMaxCells + 1}) {
+        scene.middle.assign(static_cast<size_t>(cells), {});
+        scene.around.assign(static_cast<size_t>(cells), {});
+        scene.behind.assign(static_cast<size_t>(cells), {});
+        scene.loud.assign(static_cast<size_t>(cells) * kFramesPerCell, 0);
+        scene.balance.assign(static_cast<size_t>(cells), kBalanceMiddle);
+        scene.voice.assign(static_cast<size_t>(cells), 0);
+        const auto data = scene.encode();
+        CHECK(data.empty() == (cells > kMaxCells));
+        CHECK(data.empty() || SpatialMap::decode(data.data(), data.size()) != nullptr);
+    }
+    // 六个小时放得下
+    CHECK(6.0 * 3600.0 / SpatialSong::kCellSeconds < kMaxCells);
+    return true;
+}
+
 bool testAnotherRecordingPlaysUntouched() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 12);
     const Stereo voice = middleVoice(frames, rate);
-    const auto map = mapOf(add(voice, wideBacking(frames, rate)), voice);
+    const auto map = mapOf(add(voice, wideBacking(frames, rate)), kHalfVoice);
     const Stereo other = add(middleVoice(frames, rate, 500.0), wideBacking(frames, rate, 991));
-    SpatialRenderer renderer(map, rate, 1024);
-    const auto out = renderAll(renderer, other);
-    CHECK(!renderer.alignment().matches());
-    const size_t late = static_cast<size_t>(rate * 8);
-    CHECK(power(out, 2, late) + power(out, 4, late) + power(out, 5, late) < 1e-6 * power(out, 0, late));
-    // 重新开始以后仍然记得对不上
-    renderer.start(0.0);
-    const auto again = renderAll(renderer, other);
-    CHECK(power(again, 2) < 1e-6 * power(again, 0));
+    for (const Room room : {Room::kFromSystem, Room::kOwn}) {
+        SpatialRenderer renderer(map, rate, 1024, room);
+        Taste spread;
+        spread.way = Taste::Way::kPlain;
+        SpatialRenderer never(map, rate, 1024, room);
+        never.season(spread);
+        // 和选了原样铺开时一样
+        const auto strayed = [&](const std::vector<float>& out, const std::vector<float>& plain, double seconds) {
+            double changed = 0.0;
+            for (size_t i = static_cast<size_t>(seconds * rate) * static_cast<size_t>(renderer.channels()); i < out.size(); ++i) {
+                changed = std::max(changed, std::fabs(static_cast<double>(out[i]) - plain[i]));
+            }
+            return changed;
+        };
+        CHECK(strayed(renderAll(renderer, other), renderAll(never, other), 8.0) < 0.01);
+        CHECK(!renderer.alignment().matches());
+        // 重新开始以后仍然记得对不上
+        renderer.start(0.0);
+        never.start(0.0);
+        CHECK(strayed(renderAll(renderer, other), renderAll(never, other), 0.0) < 0.01);
+    }
     return true;
 }
 
@@ -503,11 +1807,11 @@ bool testAnotherRecordingIsGivenUpAfterAWhile() {
     const auto frames = static_cast<size_t>(rate * 20);
     const Stereo voice = middleVoice(frames, rate);
     const Stereo mix = add(voice, wideBacking(frames, rate));
-    const auto map = mapOf(mix, voice);
+    const auto map = mapOf(mix, kHalfVoice);
     const Stereo other = add(middleVoice(frames, rate, 500.0), wideBacking(frames, rate, 991));
     SpatialRenderer renderer(map, rate, 1024);
     const auto feed = [&](const Stereo& song, double from, double to) {
-        std::vector<float> sink(1024 * SpatialRenderer::kChannels);
+        std::vector<float> sink(1024 * SpatialRenderer::kEars);
         for (auto at = static_cast<size_t>(from * rate); at + 1024 <= static_cast<size_t>(to * rate); at += 1024) {
             for (int done = 0; done < 1024;) {
                 done += renderer.push(song[0].data() + at + done, song[1].data() + at + done, 1024 - done);
@@ -532,7 +1836,7 @@ bool testStartsInTheMiddle() {
     const double rate = 48000.0;
     const auto frames = static_cast<size_t>(rate * 6);
     const auto analysed = static_cast<size_t>(44100.0 * 6);
-    const auto map = mapOf(middleVoice(analysed, 44100.0), middleVoice(analysed, 44100.0));
+    const auto map = mapOf(middleVoice(analysed, 44100.0), kOnlyVoice);
     const Stereo mix = middleVoice(frames, rate);
     SpatialRenderer whole(map, rate, 1024);
     const auto all = renderAll(whole, mix);
@@ -542,13 +1846,13 @@ bool testStartsInTheMiddle() {
     SpatialRenderer part(map, rate, 1024);
     part.start(3.21);
     const auto tail = renderAll(part, rest);
-    CHECK(tail.size() == rest[0].size() * 6);
+    CHECK(tail.size() == rest[0].size() * 2);
     double error = 0.0;
     double total = 0.0;
     for (size_t i = 9600; i < rest[0].size(); ++i) {
-        const double difference = tail[i * 6 + 2] - all[(from + i) * 6 + 2];
+        const double difference = tail[i * 2] - all[(from + i) * 2];
         error += difference * difference;
-        total += static_cast<double>(all[(from + i) * 6 + 2]) * all[(from + i) * 6 + 2];
+        total += static_cast<double>(all[(from + i) * 2]) * all[(from + i) * 2];
     }
     CHECK(error < 0.01 * total);
     return true;
@@ -557,13 +1861,24 @@ bool testStartsInTheMiddle() {
 bool testRenderingDoesNotAllocate() {
     const double rate = 48000.0;
     const Stereo in = wideBacking(static_cast<size_t>(rate * 2), rate);
-    SpatialRenderer renderer(flatMap(100), rate, 1024);
-    std::vector<float> out(1024 * 6);
+    Random random(9);
+    Scene scene = randomScene(random, 60);
+    scene.recipe = {};
+    const auto map = decode(scene);
+    SpatialRenderer renderer(rate, 1024, Room::kOwn);
+    std::vector<float> out(1024 * SpatialRenderer::kEars);
     const long before = allocations.load();
     renderer.start(0.0);
     for (size_t at = 0; at + 1024 <= in[0].size(); at += 1024) {
+        if (at == 10 * 1024) {
+            renderer.place(map);
+        }
         renderer.push(&in[0][at], &in[1][at], 1024);
         renderer.pull(out.data(), 1024);
+        Taste taste;
+        taste.behind = static_cast<float>(at % 3);
+        taste.voice = static_cast<float>(at % 5);
+        renderer.season(taste);
     }
     renderer.start(1.0);
     renderer.finish();
@@ -573,39 +1888,109 @@ bool testRenderingDoesNotAllocate() {
 
 } // namespace
 
-void* operator new(std::size_t size) {
-    ++allocations;
-    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
-        return memory;
-    }
-    throw std::bad_alloc();
+/** 不内联，不然编译器看到 new 和 free 直接配对，会以为用错了 */
+#if defined(_MSC_VER)
+#define NEVER_INLINE __declspec(noinline)
+#else
+#define NEVER_INLINE __attribute__((noinline))
+#endif
+
+/** 系统实际给了多少字节 */
+std::size_t sizeOf(void* memory) {
+#if defined(_MSC_VER)
+    return _msize(memory);
+#elif defined(__APPLE__)
+    return malloc_size(memory);
+#else
+    return malloc_usable_size(memory);
+#endif
 }
 
-void operator delete(void* memory) noexcept { std::free(memory); }
-void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+NEVER_INLINE void* operator new(std::size_t size) {
+    ++allocations;
+    if (allocationsLeft.load() >= 0 && std::this_thread::get_id() != kMain && allocationsLeft.fetch_sub(1) <= 0) {
+        allocationsLeft = 0;
+        throw std::bad_alloc();
+    }
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) {
+        throw std::bad_alloc();
+    }
+    const long now = heldBytes += static_cast<long>(sizeOf(memory));
+    for (long seen = peakBytes.load(); now > seen && !peakBytes.compare_exchange_weak(seen, now);) {
+    }
+    return memory;
+}
 
-int main() {
+NEVER_INLINE void operator delete(void* memory) noexcept {
+    if (memory != nullptr) {
+        heldBytes -= static_cast<long>(sizeOf(memory));
+        std::free(memory);
+    }
+}
+NEVER_INLINE void operator delete(void* memory, std::size_t) noexcept { operator delete(memory); }
+
+/** 给两个数 i n 就只跑 n 份里的第 i 份，几份可以同时跑 */
+int main(int argc, char** argv) {
+    const int part = argc > 2 ? std::atoi(argv[1]) : 0;
+    const int parts = argc > 2 ? std::max(1, std::atoi(argv[2])) : 1;
     const std::vector<std::pair<const char*, std::function<bool()>>> tests{
         {"coder round trip", testCoderRoundTrip},
         {"map round trip", testMapRoundTrip},
         {"damaged map is refused", testDamagedMapIsRefused},
         {"wrong length is refused", testWrongLengthIsRefused},
         {"bass stays in front", testBassStaysInFront},
-        {"untouched sound keeps its timing", testUntouchedSoundKeepsItsTiming},
+        {"sound keeps its timing", testSoundKeepsItsTiming},
         {"latency is enough", testLatencyIsEnough},
         {"voice goes to the centre and backing around", testVoiceGoesToTheCentreAndBackingAround},
+        {"voice reaches the ears as recorded", testVoiceReachesTheEarsAsRecorded},
+        {"sounds reach the ears like real speakers", testSoundsReachTheEarsLikeRealSpeakers},
+        {"voice and backing are balanced", testVoiceAndBackingAreBalanced},
+        {"balance keeps the loudness", testBalanceKeepsTheLoudness},
+        {"odd tone is pulled back", testOddToneIsPulledBack},
+        {"wide songs keep some of the recording", testWideSongsKeepSomeOfTheRecording},
+        {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},
+        {"the way can be chosen while playing", testTheWayCanBeChosenWhilePlaying},
+        {"faint backing is not blown up", testFaintBackingIsNotBlownUp},
+        {"map can arrive while playing", testMapCanArriveWhilePlaying},
+        {"less goes behind while someone sings", testLessGoesBehindWhileSomeoneSings},
+        {"centred leads stay in front", testCentredLeadsStayInFront},
+        {"narrow instruments are spread", testNarrowInstrumentsAreSpread},
+        {"everyone can season to taste", testEveryoneCanSeasonToTaste},
+        {"each sound has its own strength", testEachSoundHasItsOwnStrength},
+        {"plain spread keeps the recording", testPlainSpreadKeepsTheRecording},
+        {"every place is as loud as before", testEveryPlaceIsAsLoudAsBefore},
+        {"narrow backing gets more room", testNarrowBackingGetsMoreRoom},
+        {"every sound has a bit of room", testEverySoundHasABitOfRoom},
+        {"mixed sounds do not cancel", testMixedSoundsDoNotCancel},
+        {"room can be left to the system", testRoomCanBeLeftToTheSystem},
         {"nothing is lost when the output waits", testNothingIsLostWhenTheOutputWaits},
         {"analysis does not depend on the rate", testAnalysisDoesNotDependOnTheRate},
+        {"every length ends", testEveryLengthEnds},
+        {"every rate looks at the same moment", testEveryRateLooksAtTheSameMoment},
+        {"weight file is checked", testWeightFileIsChecked},
+        {"network splits into shares", testNetworkSplitsIntoShares},
+        {"analysis in pieces is the same", testAnalysisInPiecesIsTheSame},
+        {"settled cells never change", testSettledCellsNeverChange},
+        {"long songs need no more memory", testLongSongsNeedNoMoreMemory},
+        {"running out of memory is reported", testRunningOutOfMemoryIsReported},
+        {"broken samples act like silence", testBrokenSamplesActLikeSilence},
         {"odd inputs stay harmless", testOddInputsStayHarmless},
         {"loud song never clips", testLoudSongNeverClips},
         {"finds the time shift", testFindsTheTimeShift},
+        {"finds the farthest shift", testFindsTheFarthestShift},
+        {"length limit is shared", testLengthLimitIsShared},
         {"another recording plays untouched", testAnotherRecordingPlaysUntouched},
         {"another recording is given up after a while", testAnotherRecordingIsGivenUpAfterAWhile},
         {"starts in the middle", testStartsInTheMiddle},
         {"rendering does not allocate", testRenderingDoesNotAllocate},
     };
     int failed = 0;
+    int number = 0;
     for (const auto& [name, test] : tests) {
+        if (number++ % parts != part) {
+            continue;
+        }
         const bool passed = test();
         std::printf("%s %s\n", passed ? "PASS" : "FAIL", name);
         failed += passed ? 0 : 1;

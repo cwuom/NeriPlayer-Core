@@ -14,22 +14,13 @@ constexpr double kHighest = 16000.0;
 double toErb(double hz) { return 21.4 * std::log10(1.0 + 0.00437 * hz); }
 double fromErb(double erb) { return (std::pow(10.0, erb / 21.4) - 1.0) / 0.00437; }
 
-float toneOf(int group, float Ear::* speaker) {
-    float sum = 0.0f;
-    int members = 0;
-    for (int fine = 0; fine < kFineBands; ++fine) {
-        if (groupOf(fine) == group) {
-            sum += earTable()[fine].*speaker;
-            ++members;
-        }
-    }
-    return std::clamp(-10.0f * std::log10(sum / static_cast<float>(members)), -kToneLimit, kToneLimit);
-}
+/** 48 首歌的平均值：低音几乎一样，越往上越宽 */
+constexpr float kUsualSame[kGroups] = {0.93f, 0.91f, 0.85f, 0.79f, 0.74f, 0.67f, 0.65f, 0.66f, 0.66f, 0.64f, 0.65f, 0.65f, 0.63f, 0.63f, 0.62f, 0.64f, 0.61f,
+                                       0.60f, 0.60f, 0.62f, 0.62f, 0.61f, 0.60f, 0.59f, 0.57f, 0.56f, 0.57f, 0.58f, 0.57f, 0.58f, 0.60f, 0.57f, 0.54f, 0.54f};
 
 } // namespace
 
-float centreTone(int group) { return toneOf(group, &Ear::centre); }
-float frontTone(int group) { return toneOf(group, &Ear::front); }
+float usualSame(int group) { return kUsualSame[group]; }
 
 const std::array<double, kFineBands + 1>& fineEdges() {
     static const std::array<double, kFineBands + 1> edges = [] {

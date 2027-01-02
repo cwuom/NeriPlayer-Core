@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <vector>
 
 namespace neri::spatial {
@@ -17,6 +18,9 @@ constexpr int kGroups = kLowGroups + kSideGroups;
 
 /** 摆位数据每格多长；和采样率无关，播放时按时间取 */
 constexpr double kFrameSeconds = 1024.0 / 44100.0;
+
+/** 坏掉的采样当成静音：一个非数就能毁掉整首的分析，或者让后面的声音全部消失 */
+inline float sane(float sample) { return std::fabs(sample) < 1000.0f ? sample : 0.0f; }
 
 constexpr int groupOf(int fine) { return fine < kLowBands ? fine / 4 : kLowGroups + (fine - kLowBands) / 3; }
 
@@ -45,9 +49,9 @@ struct Ear {
 
 const std::array<Ear, kFineBands>& earTable();
 
-/** 声音全在中置或全在正前方时，补多少 dB 才和原曲在耳边一样响；超出上限的不硬补 */
+/** 音色最多补多少 dB，超出的不硬补 */
 constexpr float kToneLimit = 6.0f;
-float centreTone(int group);
-float frontTone(int group);
+/** 没分析过的歌，当它左右有这么像 */
+float usualSame(int group);
 
 } // namespace neri::spatial

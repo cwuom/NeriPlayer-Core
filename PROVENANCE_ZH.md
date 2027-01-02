@@ -26,3 +26,16 @@
 ## 测量数据
 
 `native/spatial/neri_spatial_ear.inc` 给 104 个频段各存 13 个数：5.1 的每个声道有多少能量到达两只耳朵，以及几个声道在耳边怎样叠加。它们是 2026 年 12 月 31 日从 macOS 上 `AUSpatialMixer` 通用耳形的输出量出来的，取三个头部朝向、左右两侧的平均。文件里没有脉冲响应，也还原不出来。渲染时只用这些数保持歌曲的音色不变。
+
+`native/spatial/neri_spatial_head.inc` 是应用自己给耳机渲染时用的 72 个数：前方和两侧的声音到远的那只耳朵晚多少、轻多少，分 34 组频段。它们是 2027 年 1 月 2 日从 [KEMAR 假人头的 HRTF 测量](https://sound.media.mit.edu/resources/KEMAR.html)算出来的，作者是麻省理工学院媒体实验室的 Bill Gardner 和 Keith Martin（1994 年），注明作者即可不受限制地使用。用的是 `diffuse.zip` 里仰角 0°、方位 45° 和 110° 的数据，假人耳朵自己的尖峰已经抹平。测量数据本身不在仓库里。
+
+`native/spatial/neri_spatial_room.inc` 是 2 × 32 条 3 到 25 毫秒的短反射：什么时候到、到哪个音箱、有多大。它们是 2027 年 1 月 1 日算出来的：从随机数出发，逐步调整到两只耳朵合起来在每个音高上一样响、各自听到的又不一样。不对应任何真实房间。
+
+## 训练数据
+
+`spatial/assets/spatial/shares.bin` 是一个小网络的权重，用来说出一首歌每个频段里人声、鼓、贝斯、吉他、钢琴和其他声音各有多响。由 NeriPlayer 在 2027 年 1 月从零训练，运行它的代码是 `native/spatial/neri_spatial_net.cpp`。
+
+- **歌曲**：[Free Music Archive](https://github.com/mdeff/fma) 中采用 CC0、公有领域、CC BY 或 CC BY-SA 的曲目，10,662 首的作者和许可见 [spatial/credits.csv](./spatial/credits.csv)。文件里没有任何歌曲或歌曲片段。
+- **学习用的答案**：[Demucs](https://github.com/adefossez/demucs) 的 `htdemucs_6s`（MIT）分出的各乐器响度，人声用 [Mel-Band RoFormer Duality](https://huggingface.co/Aname-Tommy/Mel-Band-Roformer_Duality)（Apache-2.0）。两个模型都不在仓库里。
+- **许可**：[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)，因为有些歌曲要求以相同方式共享。
+- [MUSDB18-HQ](https://doi.org/10.5281/zenodo.3338373) 和 [BabySlakh](https://zenodo.org/records/4603870) 只用来测量，没有参加训练。

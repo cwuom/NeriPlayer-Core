@@ -1,101 +1,106 @@
 #pragma once
 
 #include "spatial/neri_spatial_map.h"
-#include "vocalsep/neri_vocalsep_fft.h"
+#include "spatial/neri_spatial_song.h"
 
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <optional>
 #include <vector>
 
 namespace neri::spatial {
 
-/** 预计放到耳边以后和原曲差多少，单位 dB */
-struct SpatialQuality {
-    /** 整首平均下来，各频段的响度偏差 */
-    float tone = 0.0f;
-    /** 每一刻的音色忽明忽暗多少 */
-    float wobble = 0.0f;
-    /** 人声比伴奏突出了多少，正数是更突出 */
-    float voice = 0.0f;
+/** 一格一格收下占比，并成三处、取成 8 级，同时统计每一处的左右关系；收完再定这首歌的摆法 */
+class SceneMaker {
+public:
+    SceneMaker();
 
-    /** 达不到的歌放原曲：宁可没有空间感，也不能比原来难听 */
-    bool keepsTheSong() const;
+    /** 接着上次的往下加。shares 是从第 cells() 格开始的占比，song 里这些格还没有丢掉 */
+    void add(const SpatialSong& song, const std::vector<float>& shares);
+    int cells() const { return static_cast<int>(scene_.middle.size()); }
+
+    Scene finish(const std::vector<float>& loudness);
+
+
+private:
+    struct Sum {
+        double ll = 0.0, rr = 0.0, re = 0.0;
+    };
+    using Groups = std::array<Sum, kGroups>;
+    static std::optional<float> sameOf(const Groups& sums);
+    /** 一格里和前后摆放有关的：人声和其余声音到耳边各有多响，乐器每个频段有多响、多该往后放 */
+    struct Moment {
+        float voice = 0.0f;
+        float others = 0.0f;
+        std::array<uint8_t, kFineBands> loud{}, want{};
+    };
+    /** 记下这一格的人声和其余声音各有多响 */
+    void hearSinging(const SpatialSong& song, const float* shares);
+    Moment momentOf(const SpatialSong& song, const float* shares) const;
+    /** 一段频率，或者一段大小 */
+    struct Range {
+        float from, to;
+    };
+    static constexpr Range kBody{300.0f, 3000.0f};
+    static constexpr Range kDeep{50.0f, 200.0f};
+    static constexpr Range kBright{5000.0f, 12000.0f};
+    /** 48 首测试歌里，中间一半的低音和高音比中音大多少 dB */
+    static constexpr Range kUsualDeep{-1.4f, 3.9f};
+    static constexpr Range kUsualBright{-14.8f, -10.7f};
+
+    float backToUsual(const Range& range, const Range& usual) const;
+    double heardIn(const Range& range) const;
+    /** 整首收完以后，定每一格的乐器有几成到身后 */
+    void placeBehind();
+    /** 整首收完以后，定每一格的人声相对伴奏加多少 */
+    void balanceVoice();
+
+    Scene scene_;
+    std::array<Groups, kPlaces> sums_{};
+    /** 每个频带放到四周的那一份，低音不放 */
+    std::array<float, kFineBands> high_{};
+    /** 每一格的人声和其余声音听起来各有多响，按能量 */
+    std::vector<float> voice_, rest_;
+    std::array<double, kFineBands> energy_{};
+    /** 分块存：整首都要留到最后，连成一片的话扩容时会占两三倍 */
+    std::deque<Moment> moments_;
+    /** 整首的鼓和乐器左右有多像 */
+    Sum drums_, others_;
+    double around_ = 0.0;
+    double all_ = 0.0;
 };
 
 /**
- * 边喂边算一首歌的摆法，只留几百格数据，不保存声音
+ * 边解码边喂一首歌，算出它的摆法：六种声音各占多少，再按这首歌的内容定怎么摆
  *
- * 输入是原曲和它的人声，左右各一路，四路等长
+ * 每凑够一批就用 lanes 条线算掉，算完只留摆法，所以歌再长占用也差不多，每条线不到 20 MB。
+ * 内存不够时抛出 std::bad_alloc，这时只能丢掉
  */
 class SpatialAnalyzer {
 public:
-    explicit SpatialAnalyzer(double sampleRate);
+    /** net 要比这个对象活得久 */
+    SpatialAnalyzer(double sampleRate, const SharesNet& net, int lanes) : song_(sampleRate), net_(net), lanes_(lanes) {}
 
-    bool valid() const { return valid_; }
+    bool valid() const { return song_.valid() && lanes_ > 0; }
+    void push(const float* left, const float* right, int count);
 
-    void push(const float* mixLeft, const float* mixRight, const float* voiceLeft, const float* voiceRight, int count);
+    /**
+     * 整份摆法数据。一格都没有、超过 kMaxCells，或者 keepGoing 中途返回假时为空
+     *
+     * keepGoing 只在调用的这条线上问。之后不能再喂
+     */
+    std::vector<uint8_t> finish(const std::function<bool()>& keepGoing);
 
-    /** 整份摆法数据；一格都没有时为空。之后不能再喂 */
-    std::vector<uint8_t> finish();
-
-    /** finish 之后有效 */
-    const SpatialQuality& quality() const { return quality_; }
 
 private:
-    static constexpr int kChunk = 256;
-    static constexpr int kMargin = 24;
+    bool place(int to, const std::function<bool()>& keepGoing);
 
-    /** 一对左右声道在一个频段里的能量和互相关 */
-    struct Pair {
-        float ll = 0.0f, rr = 0.0f, re = 0.0f, im = 0.0f;
-    };
-    struct Cell {
-        Pair mix, voice, rest;
-        /** 人声的中间部分和原曲的中间部分有多一致 */
-        float common = 0.0f;
-    };
-    using Frame = std::array<Cell, kFineBands>;
-    struct Work;
-
-    int64_t windowStart(int frame) const;
-    void transform();
-    void process(int from, int to, bool last);
-    void smooth(Work& work) const;
-    void placeCentre(Work& work) const;
-    void placeSides(Work& work) const;
-    void matchTone(Work& work);
-    void judge(const Work& work, int from, int to);
-    SpatialQuality verdict() const;
-
-    double sampleRate_;
-    int size_;
-    vocalsep::RealFft fft_;
-    bool valid_;
-    std::vector<int> bands_;
-    std::vector<float> window_;
-    std::array<std::vector<float>, 4> input_;
-    std::array<std::vector<float>, 4> re_;
-    std::array<std::vector<float>, 4> im_;
-    std::vector<float> scratch_;
-    std::vector<Frame> frames_;
-    /** input_ 里第一个采样在歌里的位置，开头垫的静音是负数 */
-    int64_t inputStart_ = 0;
-    /** frames_ 里第一格在整首歌里的序号 */
-    int base_ = 0;
-    int next_ = 0;
-
-    std::array<float, kFineBands> split_{};
-    std::array<float, kFineBands> air_{};
-    std::array<float, kGroups> centreTone_{};
-    std::array<float, kGroups> frontTone_{};
-
-    MapWriter writer_;
-    std::array<double, kGroups> want_{};
-    std::array<double, kGroups> got_{};
-    std::array<double, kGroups> moved_{};
-    std::array<double, kGroups> movedSquare_{};
-    double voiceWant_ = 0.0, voiceGot_ = 0.0, restWant_ = 0.0, restGot_ = 0.0;
-    SpatialQuality quality_;
+    SpatialSong song_;
+    const SharesNet& net_;
+    int lanes_;
+    SceneMaker maker_;
 };
 
 } // namespace neri::spatial
