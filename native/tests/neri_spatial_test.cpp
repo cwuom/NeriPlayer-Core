@@ -2173,6 +2173,28 @@ bool testTakesDifferOnlyInPlaceAndRoom() {
     return true;
 }
 
+/** 整段都很轻的歌也一样：三份照样一样响，也不会因为太轻就做不出来 */
+bool testQuietTakesAreEquallyLoud() {
+    const double rate = 48000.0;
+    const Stereo voice = middleVoice(static_cast<size_t>(rate * 5), rate);
+    const auto map = mapOf(voice, kHalfVoice);
+    const auto usual = makeTakes(map, interleaved(voice).data(), static_cast<int>(voice[0].size()), 48000, 0.0, 1.0);
+    CHECK(usual.has_value());
+    for (const double wanted : {-62.0, -66.0, -69.0}) {
+        auto quiet = interleaved(voice);
+        const double gain = std::pow(10.0, (wanted - *integratedLoudness(quiet, kTakeRate)) / 20.0);
+        for (float& value : quiet) {
+            value *= static_cast<float>(gain);
+        }
+        const auto takes = makeTakes(map, quiet.data(), static_cast<int>(voice[0].size()), 48000, 0.0, 1.0);
+        CHECK(takes.has_value());
+        for (const auto& take : *takes) {
+            CHECK(std::fabs(*integratedLoudness(take, kTakeRate) - *integratedLoudness((*usual)[kOriginalTake], kTakeRate)) < 0.05);
+        }
+    }
+    return true;
+}
+
 /** 什么采样率的歌，三个版本都对得上同一时刻：正中的人声在哪份里都不早不晚 */
 bool testTakesOfEveryRateLineUp() {
     for (const int rate : {44100, 48000, 96000}) {
@@ -2592,6 +2614,7 @@ int main(int argc, char** argv) {
         {"limiter stays steady in loud songs", testLimiterStaysSteadyInLoudSongs},
         {"own rendering is as loud as the song", testOwnRenderingIsAsLoudAsTheSong},
         {"takes differ only in place and room", testTakesDifferOnlyInPlaceAndRoom},
+        {"quiet takes are equally loud", testQuietTakesAreEquallyLoud},
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
         {"loudness follows the standard", testLoudnessFollowsTheStandard},
         {"takes are written as wav", testTakesAreWrittenAsWav},

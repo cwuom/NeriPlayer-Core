@@ -71,6 +71,12 @@ std::vector<float> resampled(const float* stereo, int frames, int side, int samp
     return out;
 }
 
+void scale(std::vector<float>& sound, double gain) {
+    for (float& value : sound) {
+        value *= static_cast<float>(gain);
+    }
+}
+
 struct Rendered {
     std::vector<float> sound;
     /** 限幅器从头到尾没动过 */
@@ -180,23 +186,21 @@ std::optional<Takes> makeTakes(const std::shared_ptr<const SpatialMap>& map, con
     for (size_t take = 0; take < takes.size(); ++take) {
         auto& sound = takes[take];
         sound.erase(sound.begin(), sound.begin() + static_cast<ptrdiff_t>(skipped * 2));
+        float peak = 0.0f;
+        for (const float value : sound) {
+            peak = std::max(peak, std::fabs(value));
+        }
+        // 先都放大到最响再量：太轻的段落不算进响度，各份放得不一样轻，漏掉的就不一样多
+        scale(sound, peak > 0.0f ? kHighest / peak : 1.0);
         const auto measured = integratedLoudness(sound, kTakeRate);
         if (!measured) {
             return std::nullopt;
         }
         loudness[take] = *measured;
-        float peak = 1e-6f;
-        for (const float value : sound) {
-            peak = std::max(peak, std::fabs(value));
-        }
-        // 三个都放得下的最响的一档
-        target = std::min(target, loudness[take] + 20.0 * std::log10(kHighest / peak));
+        target = std::min(target, loudness[take]);
     }
     for (size_t take = 0; take < takes.size(); ++take) {
-        const auto gain = static_cast<float>(std::pow(10.0, (target - loudness[take]) / 20.0));
-        for (float& value : takes[take]) {
-            value *= gain;
-        }
+        scale(takes[take], std::pow(10.0, (target - loudness[take]) / 20.0));
     }
     return takes;
 }
