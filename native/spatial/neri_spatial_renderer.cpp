@@ -381,7 +381,10 @@ float SpatialRenderer::roomLeft() const {
     const auto power = [](float decibels) { return std::pow(10.0f, decibels / 10.0f); };
     const float voice = now.voice * now.voice / (usual.voice * usual.voice);
     const float backing = now.backing * now.backing / (usual.backing * usual.backing);
-    const Rises more{voice, backing * power(taste_.drums), backing * power(taste_.bass), backing * power(taste_.others), power(taste_.low), power(taste_.high)};
+    // 凭耳朵调响的那几段也要留出余地，不然会破音
+    const float deep = measured_ ? taste_.tone * measured_->bass : 0.0f;
+    const float bright = measured_ ? taste_.tone * std::max({0.0f, measured_->presence, measured_->treble}) : 0.0f;
+    const Rises more{voice, backing * power(taste_.drums), backing * power(taste_.bass), backing * power(taste_.others), power(taste_.low + deep), power(taste_.high + bright)};
     const float ear = recipe.topEar + riseOf(recipe.earRises, more);
     // 正中那个声道只有交给系统时才有，自己渲染的一开始就合到了耳朵里
     const float top = direct_ ? ear : std::max(ear, recipe.topMiddle + riseOf(recipe.middleRises, more));
@@ -393,7 +396,7 @@ bool SpatialRenderer::places() const { return map_ != nullptr && (taste_.way == 
 /** 声音换了地方，到耳边会变响变亮，人声就显得远。按这首歌里每处声音自己的左右关系补回来 */
 void SpatialRenderer::prepareTone() {
     const Recipe recipe = map_ != nullptr ? map_->recipe() : Recipe{};
-    const float deeper = taste_.low + (taste_.calibrate ? recipe.low : 0.0f);
+    const float deeper = taste_.low + (taste_.calibrate ? recipe.low : 0.0f) + (measured_ ? taste_.tone * measured_->bass : 0.0f);
     const float brighter = taste_.high + (taste_.calibrate ? recipe.high : 0.0f);
     hold_ = roomLeft();
     const std::array<float, 2> depth{recipe.openFront * taste_.open, recipe.openAround * taste_.open};
