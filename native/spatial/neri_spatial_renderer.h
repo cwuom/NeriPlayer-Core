@@ -56,7 +56,9 @@ public:
 private:
     int step_;
     float gain_ = 1.0f;
-    float release_;
+    /** 最近平均压到多少。零星的尖峰过后很快回到这里，再慢慢放开：一直很响的歌才不会跟着鼓点忽大忽小 */
+    float usual_ = 1.0f;
+    float settle_, quick_, slow_;
 };
 
 /** 由谁变成耳机里的两个声道：自己算的放出来就能听，交给系统的是 5.1。反射只有自己算时才加，系统有它自己的房间 */
@@ -141,8 +143,10 @@ class SpatialRenderer {
 public:
     static constexpr int kChannels = 6;
     static constexpr int kEars = 2;
-    /** 整体留 2 dB 余量。拆开摆还会更高的歌，再按它最响的地方多留，见 Recipe::topMiddle */
+    /** 交给系统时整体留 2 dB 余量。拆开摆还会更高的歌，再按它最响的地方多留，见 Recipe::topMiddle */
     static constexpr float kHeadroom = 0.794f;
+    /** 自己渲染时不留：到耳边本来就和原曲一样响，留了就会变小声。零星的尖峰由限幅器收 */
+    static constexpr float kOwnHeadroom = 1.0f;
 
     /** maxBlock：一次最多喂多少帧。map 是空的就不能用 */
     SpatialRenderer(std::shared_ptr<const SpatialMap> map, double sampleRate, int maxBlock, Room room = Room::kOwn);

@@ -2,6 +2,7 @@
 #include "spatial/neri_spatial_coder.h"
 #include "spatial/neri_spatial_head.h"
 #include "spatial/neri_spatial_renderer.h"
+#include "spatial/neri_spatial_takes.h"
 
 #include <algorithm>
 #include <array>
@@ -576,7 +577,7 @@ bool testEveryPlaceIsAsLoudAsBefore() {
                 ++first;
             }
             for (int group = first; group < kGroups - 1; ++group) {
-                const double change = 10.0 * std::log10(after[group] / before[group]) - 20.0 * std::log10(SpatialRenderer::kHeadroom);
+                const double change = 10.0 * std::log10(after[group] / before[group]) - 20.0 * std::log10(where == Room::kOwn ? SpatialRenderer::kOwnHeadroom : SpatialRenderer::kHeadroom);
                 // 自己渲染时还有方向带来的音色：前后各有多少，就在两条曲线之间
                 const auto turned = [&](Speaker speaker) { return placed ? 20.0 * std::log10(turnedTone(speaker, groupCentre(group))) : 0.0; };
                 CHECK(change > std::min(turned(kFrontSpeaker), turned(kAroundSpeaker)) - 1.25);
@@ -644,8 +645,8 @@ bool testVoiceReachesTheEarsAsRecorded() {
     renderer.season(taste);
     const auto out = renderAll(renderer, in);
     for (size_t i = 0; i < frames; ++i) {
-        CHECK(std::fabs(out[i * 2] - in[0][i] * SpatialRenderer::kHeadroom) < 1e-4f);
-        CHECK(std::fabs(out[i * 2 + 1] - in[1][i] * SpatialRenderer::kHeadroom) < 1e-4f);
+        CHECK(std::fabs(out[i * 2] - in[0][i] * SpatialRenderer::kOwnHeadroom) < 1e-4f);
+        CHECK(std::fabs(out[i * 2 + 1] - in[1][i] * SpatialRenderer::kOwnHeadroom) < 1e-4f);
     }
     return true;
 }
@@ -705,7 +706,7 @@ bool testSoundsReachTheEarsLikeRealSpeakers() {
                 // 只有先后和强弱，音色单独算：两只耳朵一共收到的和放出来的一样多
                 CHECK(std::fabs(std::norm(ears.close) + std::norm(ears.far) - 1.0f) < 1e-5f);
                 CHECK(std::norm(ears.close) > std::norm(ears.far));
-                const double scale = 0.5 * SpatialRenderer::kHeadroom * turnedTone(kFrontSpeaker, hz);
+                const double scale = 0.5 * SpatialRenderer::kOwnHeadroom * turnedTone(kFrontSpeaker, hz);
                 CHECK(std::abs(toneAt(left, 0, at, hz, rate) - scale * std::complex<double>(ears.close)) < 0.02);
                 CHECK(std::abs(toneAt(left, 1, at, hz, rate) - scale * std::complex<double>(ears.far)) < 0.02);
             }
@@ -1391,8 +1392,8 @@ bool testMixedSoundsDoNotCancel() {
         const auto after = atTheEars(renderAll(renderer, in), rate, Room::kOwn);
         std::vector<float> same(frames * 2);
         for (size_t i = 0; i < frames; ++i) {
-            same[i * 2] = in[0][i] * SpatialRenderer::kHeadroom;
-            same[i * 2 + 1] = in[1][i] * SpatialRenderer::kHeadroom;
+            same[i * 2] = in[0][i] * SpatialRenderer::kOwnHeadroom;
+            same[i * 2 + 1] = in[1][i] * SpatialRenderer::kOwnHeadroom;
         }
         const auto before = atTheEars(same, rate, Room::kOwn);
         const auto change = [&](double from, double to) {
@@ -2060,7 +2061,8 @@ bool testLoudSongKeepsRoom() {
                 }
                 return std::pair{renderer.lowestGain(), peak};
             };
-            CHECK(render(loud).first > 0.85f);
+            // 自己渲染的要和原曲一样响，削平过的声音又削不平了，限幅器得多收一点
+            CHECK(render(loud).first > (room == Room::kOwn ? 0.7f : 0.85f));
             CHECK(render(loud).second > 0.45f);
             CHECK(render(soft).first == 1.0f);
         }
@@ -2070,6 +2072,7 @@ bool testLoudSongKeepsRoom() {
 
 /** 采样率再高，限幅器收和放的快慢也一样 */
 bool testLimiterKeepsItsPace() {
+    float atLowestRate = 0.0f;
     for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0}) {
         SpatialLimiter limiter(rate);
         std::array<float, SpatialLimiter::kAhead + 1> peaks{};
@@ -2088,7 +2091,191 @@ bool testLimiterKeepsItsPace() {
         for (int i = 0; i < static_cast<int>(0.4 / step); ++i) {
             before = limiter.next(peaks.data());
         }
-        CHECK(std::fabs(before - (1.0f - (1.0f - SpatialLimiter::kCeiling / 2.0f) / std::exp(1.0f))) < 0.02f);
+        atLowestRate = rate == 44100.0 ? before : atLowestRate;
+        // 零星一个 6 dB 的尖峰，0.4 秒以后放开一大半
+        CHECK(before > 0.83f && std::fabs(before - atLowestRate) < 0.01f);
+    }
+    return true;
+}
+
+/** 一直很响的歌，压住以后稳在那里，不跟着一下一下的鼓点放开又收紧 */
+bool testLimiterStaysSteadyInLoudSongs() {
+    SpatialLimiter limiter(48000.0);
+    std::array<float, SpatialLimiter::kAhead + 1> peaks{};
+    const double step = limiter.step() / 48000.0;
+    // 每 0.25 秒一下鼓，中间也不轻
+    const int beat = static_cast<int>(0.25 / step);
+    float least = 1.0f;
+    float most = 0.0f;
+    for (int i = 0; i < beat * 40; ++i) {
+        std::rotate(peaks.begin(), peaks.begin() + 1, peaks.end());
+        peaks.back() = i % beat < beat / 4 ? 1.4f : 0.9f;
+        const float now = limiter.next(peaks.data());
+        CHECK(now * peaks.front() <= SpatialLimiter::kCeiling + 1e-3f);
+        if (i > beat * 30) {
+            least = std::min(least, now);
+            most = std::max(most, now);
+        }
+    }
+    CHECK(20.0f * std::log10(most / least) < 1.0f);
+    return true;
+}
+
+std::vector<float> interleaved(const Stereo& in) {
+    std::vector<float> out;
+    for (size_t i = 0; i < in[0].size(); ++i) {
+        out.insert(out.end(), {in[0][i], in[1][i]});
+    }
+    return out;
+}
+
+/** 三个版本一样长、一样响；原曲那份一点没改；自动平衡、自动高低音都不掺进来 */
+bool testTakesDifferOnlyInPlaceAndRoom() {
+    const double rate = 48000.0;
+    const Stereo in = add(middleVoice(static_cast<size_t>(rate * 5), rate), wideBacking(static_cast<size_t>(rate * 5), rate));
+    const auto song = listen(in, rate);
+    Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, kHalfVoice)));
+    const auto map = decode(scene);
+    const auto takes = makeTakes(map, interleaved(in).data(), static_cast<int>(in[0].size()), 48000, 0.0, 1.0);
+    CHECK(takes.has_value());
+    const auto loud = integratedLoudness((*takes)[kOriginalTake], kTakeRate);
+    CHECK(loud.has_value());
+    const float scale = (*takes)[kOriginalTake][0] / in[0][48000];
+    float peak = 0.0f;
+    for (const auto& take : *takes) {
+        CHECK(take.size() == static_cast<size_t>(rate * 4) * 2);
+        CHECK(std::fabs(*integratedLoudness(take, kTakeRate) - *loud) < 0.01);
+        for (const float value : take) {
+            peak = std::max(peak, std::fabs(value));
+        }
+    }
+    CHECK(peak > 0.88f && peak < 0.9f);
+    for (size_t i = 0; i < (*takes)[kOriginalTake].size(); ++i) {
+        CHECK(std::fabs((*takes)[kOriginalTake][i] - scale * in[i % 2][48000 + i / 2]) < 1e-5f);
+    }
+    const auto apart = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        double difference = 0.0;
+        double whole = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            difference += (a[i] - b[i]) * (a[i] - b[i]);
+            whole += a[i] * a[i];
+        }
+        return 10.0 * std::log10(difference / whole + 1e-20);
+    };
+    CHECK(apart((*takes)[kOriginalTake], (*takes)[kPlacedTake]) > -25.0);
+    // 反射只是在摆好位置的那份上加一点，不会比它本身还大
+    CHECK(apart((*takes)[kPlacedTake], (*takes)[kRoomTake]) > -25.0 && apart((*takes)[kPlacedTake], (*takes)[kRoomTake]) < -5.0);
+    scene.recipe.lift = 3.0f;
+    scene.recipe.low = 3.0f;
+    scene.recipe.high = -3.0f;
+    const auto automatic = makeTakes(decode(scene), interleaved(in).data(), static_cast<int>(in[0].size()), 48000, 0.0, 1.0);
+    CHECK(automatic.has_value() && apart((*takes)[kRoomTake], (*automatic)[kRoomTake]) < -60.0);
+    return true;
+}
+
+/** 什么采样率的歌，三个版本都对得上同一时刻：正中的人声在哪份里都不早不晚 */
+bool testTakesOfEveryRateLineUp() {
+    for (const int rate : {44100, 48000, 96000}) {
+        Stereo in = silence(static_cast<size_t>(rate) * 4);
+        const auto at = static_cast<size_t>(rate) * 2;
+        for (size_t i = 0; i < in[0].size(); ++i) {
+            const double time = (static_cast<double>(i) - static_cast<double>(at)) / rate;
+            in[0][i] = in[1][i] = static_cast<float>(0.5 * std::exp(-time * time * 1e4) * std::cos(2.0 * kPi * 1000.0 * time) + 1e-3 * std::sin(2.0 * kPi * 300.0 * time));
+        }
+        const auto takes = makeTakes(mapOf(in, kOnlyVoice, rate), interleaved(in).data(), static_cast<int>(in[0].size()), rate, 0.0, 1.0);
+        CHECK(takes.has_value());
+        for (const auto& take : *takes) {
+            CHECK(std::abs(static_cast<int>(take.size() / 2) - 3 * kTakeRate) <= 1);
+            const auto top = std::max_element(take.begin(), take.end());
+            CHECK(std::abs(static_cast<int>((top - take.begin()) / 2) - kTakeRate) <= 1);
+        }
+    }
+    const Stereo in = middleVoice(48000 * 2, 48000.0);
+    const auto map = mapOf(in, kOnlyVoice, 48000.0);
+    const auto sound = interleaved(in);
+    const int frames = static_cast<int>(in[0].size());
+    CHECK(!makeTakes(nullptr, sound.data(), frames, 48000, 0.0, 0.0));
+    CHECK(!makeTakes(map, sound.data(), frames, 1000, 0.0, 0.0));
+    CHECK(!makeTakes(map, sound.data(), frames, 48000, 0.0, 2.0));
+    CHECK(!makeTakes(map, sound.data(), frames, 48000, 0.0, -1.0));
+    const std::vector<float> nothing(sound.size());
+    CHECK(!makeTakes(map, nothing.data(), frames, 48000, 0.0, 0.0));
+    return true;
+}
+
+/** BS.1770 自己给的校准点：左右两边都是 −23 dBFS 的 997 Hz 正弦，就是 −23 LUFS；中间的静音不算进去 */
+bool testLoudnessFollowsTheStandard() {
+    for (const int rate : {44100, 48000, 96000}) {
+        std::vector<float> tone;
+        for (int i = 0; i < rate * 4; ++i) {
+            const auto value = static_cast<float>(std::pow(10.0, -23.0 / 20.0) * std::sin(2.0 * kPi * 997.0 * i / rate));
+            tone.insert(tone.end(), {value, value});
+        }
+        const auto loud = integratedLoudness(tone, rate);
+        CHECK(loud.has_value() && std::fabs(*loud + 23.0) < 0.1);
+        tone.resize(tone.size() * 2);
+        CHECK(std::fabs(*integratedLoudness(tone, rate) - *loud) < 0.5);
+    }
+    CHECK(!integratedLoudness(std::vector<float>(96000), 48000));
+    CHECK(!integratedLoudness({}, 48000));
+    return true;
+}
+
+bool testTakesAreWrittenAsWav() {
+    const auto file = wavOf({0.0f, 1.0f, -1.0f, 0.5f, 2.0f, -2.0f}, kTakeRate);
+    const auto number = [&](size_t at, int bytes) {
+        uint32_t value = 0;
+        for (int i = 0; i < bytes; ++i) {
+            value |= static_cast<uint32_t>(file[at + static_cast<size_t>(i)]) << (8 * i);
+        }
+        return value;
+    };
+    CHECK(file.size() == 44 + 6 * 3);
+    CHECK(std::memcmp(file.data(), "RIFF", 4) == 0 && std::memcmp(file.data() + 8, "WAVEfmt ", 8) == 0 && std::memcmp(file.data() + 36, "data", 4) == 0);
+    CHECK(number(4, 4) == file.size() - 8 && number(40, 4) == 18);
+    CHECK(number(20, 2) == 1 && number(22, 2) == 2 && number(24, 4) == 48000 && number(28, 4) == 288000 && number(32, 2) == 6 && number(34, 2) == 24);
+    CHECK(number(44, 3) == 0 && number(47, 3) == 0x7FFFFF && number(50, 3) == 0x800001 && number(53, 3) == 0x400000);
+    // 超出范围的收住，不会翻到另一头
+    CHECK(number(56, 3) == 0x7FFFFF && number(59, 3) == 0x800001);
+    return true;
+}
+
+/** 自己渲染的和原曲一样响：开关一比，变的只该是位置。摆法晚到时也不会忽然变小声 */
+bool testOwnRenderingIsAsLoudAsTheSong() {
+    const double rate = 48000.0;
+    const Stereo in = add(middleVoice(static_cast<size_t>(rate * 6), rate), wideBacking(static_cast<size_t>(rate * 6), rate));
+    const auto song = listen(in, rate);
+    Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, kHalfVoice)));
+    // 推算里最响的那些歌也不往下让
+    scene.recipe.topEar = scene.recipe.topMiddle = 2.0f;
+    const auto loudness = [&](const auto& sample, double from, double to) {
+        double sum = 0.0;
+        for (auto i = static_cast<size_t>(from * rate); i < static_cast<size_t>(to * rate); ++i) {
+            for (size_t ear = 0; ear < 2; ++ear) {
+                sum += static_cast<double>(sample(i, ear)) * sample(i, ear);
+            }
+        }
+        return 10.0 * std::log10(sum);
+    };
+    const auto original = [&](size_t i, size_t ear) { return in[ear][i]; };
+    SpatialRenderer placed(decode(scene), rate, 1024, Room::kOwn);
+    const auto steady = renderAll(placed, in);
+    SpatialRenderer late(rate, 1024, Room::kOwn);
+    std::vector<float> out;
+    std::vector<float> block(1024 * 2);
+    for (size_t at = 0; at < in[0].size();) {
+        if (at >= static_cast<size_t>(rate * 3)) {
+            late.place(decode(scene));
+        }
+        const int taken = late.push(&in[0][at], &in[1][at], static_cast<int>(std::min<size_t>(512, in[0].size() - at)));
+        at += static_cast<size_t>(taken);
+        for (int got = late.pull(block.data(), 1024); got > 0; got = late.pull(block.data(), 1024)) {
+            out.insert(out.end(), block.begin(), block.begin() + got * 2);
+        }
+    }
+    for (const auto& [from, to] : {std::pair(0.5, 2.5), {3.1, 3.6}, {4.0, 5.5}}) {
+        CHECK(std::fabs(loudness([&](size_t i, size_t ear) { return steady[i * 2 + ear]; }, from, to) - loudness(original, from, to)) < 0.8);
+        CHECK(std::fabs(loudness([&](size_t i, size_t ear) { return out[i * 2 + ear]; }, from, to) - loudness(original, from, to)) < 0.8);
     }
     return true;
 }
@@ -2402,6 +2589,12 @@ int main(int argc, char** argv) {
         {"more of one sound hardly lowers the rest", testMoreOfOneSoundHardlyLowersTheRest},
         {"rises add up", testRisesAddUp},
         {"limiter keeps its pace", testLimiterKeepsItsPace},
+        {"limiter stays steady in loud songs", testLimiterStaysSteadyInLoudSongs},
+        {"own rendering is as loud as the song", testOwnRenderingIsAsLoudAsTheSong},
+        {"takes differ only in place and room", testTakesDifferOnlyInPlaceAndRoom},
+        {"takes of every rate line up", testTakesOfEveryRateLineUp},
+        {"loudness follows the standard", testLoudnessFollowsTheStandard},
+        {"takes are written as wav", testTakesAreWrittenAsWav},
         {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},
         {"finds the farthest shift", testFindsTheFarthestShift},

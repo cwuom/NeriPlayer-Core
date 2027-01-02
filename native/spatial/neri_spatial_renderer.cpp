@@ -14,7 +14,6 @@ constexpr float kRoot2 = 1.41421356237f;
 constexpr double kPi = 3.14159265358979323846;
 /** 汉宁窗用两次、步长四分之一，叠起来正好是 1.5 */
 constexpr float kOverlap = 1.5f;
-constexpr float kGain = SpatialRenderer::kHeadroom / kOverlap;
 /** 对得上和对不上之间，半秒走完 */
 constexpr float kTrustStep = 1.0f / 22.0f;
 
@@ -35,10 +34,12 @@ constexpr float kMostStrength = 6.0f;
 constexpr float kMostApart = 9.0f;
 /** 推算的最高点留到这么多 dB，再加上整体的 2 dB 余量就是 −0.5。零星超出来的由限幅器收；定高了会发破，定低了白白变小声 */
 constexpr float kHottest = 1.5f;
-/** 自己渲染时还要加上房间声和方向带来的音色，推算里没有这两样，多留一些 */
-constexpr float kOwnHottest = -1.5f;
-/** 限幅器收完以后多久放开一大半，单位秒 */
-constexpr double kRelease = 0.4;
+/** 自己渲染时要和原曲一样响。没动过强弱的歌几乎都不到这里，调高了什么才往下让 */
+constexpr float kOwnHottest = 2.0f;
+/** 限幅器多久跟上最近的平均、尖峰过后多久回到平均、多久全部放开，单位秒 */
+constexpr double kSettle = 0.2;
+constexpr double kQuickRelease = 0.1;
+constexpr double kSlowRelease = 1.5;
 
 /** 房间声：直达声过后先空这么多毫秒再开始，到多久为止，多密，轻 60 dB 要多久。紧贴着直达声会混成一个，音色就变了 */
 constexpr double kRoomFrom = 13.0;
@@ -170,11 +171,17 @@ void SpatialAlignment::decide() {
 }
 
 SpatialLimiter::SpatialLimiter(double sampleRate)
-    : step_(64 * static_cast<int>(std::clamp(std::lround(sampleRate / 48000.0), 1l, 8l))), release_(static_cast<float>(1.0 - std::exp(-step_ / (kRelease * sampleRate)))) {}
+    : step_(64 * static_cast<int>(std::clamp(std::lround(sampleRate / 48000.0), 1l, 8l))) {
+    const auto within = [&](double seconds) { return static_cast<float>(1.0 - std::exp(-step_ / (seconds * sampleRate))); };
+    settle_ = within(kSettle);
+    quick_ = within(kQuickRelease);
+    slow_ = within(kSlowRelease);
+}
 
-void SpatialLimiter::reset() { gain_ = 1.0f; }
+void SpatialLimiter::reset() { gain_ = usual_ = 1.0f; }
 
 float SpatialLimiter::next(const float* peaks) {
+    usual_ += gain_ < usual_ ? (gain_ - usual_) * settle_ : (1.0f - usual_) * slow_;
     float target = 1.0f;
     for (int i = 0; i <= kAhead; ++i) {
         const float allowed = peaks[i] > kCeiling ? kCeiling / peaks[i] : 1.0f;
@@ -192,7 +199,8 @@ float SpatialLimiter::next(const float* peaks) {
         for (int i = 0; i <= kAhead; ++i) {
             ceiling = std::min(ceiling, peaks[i] > kCeiling ? kCeiling / peaks[i] : 1.0f);
         }
-        gain_ = std::min(gain_ + (1.0f - gain_) * release_, std::max(gain_, ceiling));
+        const float freed = gain_ + std::max(0.0f, usual_ - gain_) * quick_ + (1.0f - gain_) * slow_;
+        gain_ = std::min(freed, std::max(gain_, ceiling));
     }
     return gain_;
 }
@@ -591,7 +599,7 @@ void SpatialRenderer::shape(double at) {
     const bool covered = map_ != nullptr && at > -2.0 - kFrameDelay && at < map_->frames() + 1.0;
     const float wanted = covered && places() && alignment_.matches() ? 1.0f : 0.0f;
     trust_ = std::clamp(wanted, trust_ - kTrustStep, trust_ + kTrustStep);
-    level_ = kGain * (1.0f + trust_ * (hold_ - 1.0f));
+    level_ = (direct_ ? kOwnHeadroom : kHeadroom) / kOverlap * (1.0f + trust_ * (hold_ - 1.0f));
     for (auto& gain : gain_) {
         std::fill(gain.begin(), gain.end(), 0.0f);
     }
