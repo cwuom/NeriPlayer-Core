@@ -189,21 +189,23 @@ std::shared_ptr<const SpatialMap> mapOf(const std::vector<Event>& events, const 
 
 } // namespace
 
-std::vector<float> sampleOf(Sample which, const Taste& taste, bool squeezed) {
+std::vector<float> sampleOf(Sample which, const Heard& heard, const Listener& listener) {
     constexpr int kBlock = 1024;
     constexpr int kAll = 2 * kSampleFrames;
     const std::vector<Event> events = eventsOf(which);
     const Sides sound = loopOf(events);
-    Taste usual = taste;
+    Taste usual = heard.taste;
     usual.way = Taste::Way::kPlaced;
     usual.calibrate = false;
-    SpatialRenderer renderer(mapOf(events, sound), kSampleRate, kBlock, Room::kOwn);
+    SpatialRenderer renderer(mapOf(events, sound), kSampleRate, kBlock, listener.room);
     renderer.season(usual);
-    std::vector<float> heard(static_cast<size_t>(kAll) * 2);
+    renderer.hear(listener.ears);
+    const auto width = static_cast<size_t>(renderer.channels());
+    std::vector<float> twice(static_cast<size_t>(kAll) * width);
     int got = 0;
     const auto collect = [&] {
         for (int part = 1; part > 0 && got < kAll; got += part) {
-            part = renderer.pull(heard.data() + static_cast<ptrdiff_t>(got) * 2, kAll - got);
+            part = renderer.pull(twice.data() + static_cast<size_t>(got) * width, kAll - got);
         }
     };
     for (int at = 0; at < kAll;) {
@@ -214,18 +216,16 @@ std::vector<float> sampleOf(Sample which, const Taste& taste, bool squeezed) {
     collect();
 
     // 头一遍开头还没有前面传来的反射，取第二遍；结尾淡着换成头一遍的结尾，它后面接的正好是第二遍的开头
-    std::vector<float> out(heard.begin() + kAll, heard.end());
-    for (size_t i = 0; i < static_cast<size_t>(kSeam) * 2; ++i) {
-        const float part = static_cast<float>(i / 2 + 1) / kSeam;
-        const size_t at = out.size() - static_cast<size_t>(kSeam) * 2 + i;
-        out[at] += (heard[at] - out[at]) * part;
+    std::vector<float> out(twice.begin() + static_cast<ptrdiff_t>(kSampleFrames * width), twice.end());
+    for (size_t i = 0; i < static_cast<size_t>(kSeam) * width; ++i) {
+        const float part = static_cast<float>(i / width + 1) / kSeam;
+        const size_t at = out.size() - static_cast<size_t>(kSeam) * width + i;
+        out[at] += (twice[at] - out[at]) * part;
     }
-    if (squeezed) {
-        for (size_t at = 0; at < out.size(); at += 2) {
-            out[at] = out[at + 1] = (out[at] + out[at + 1]) / 2.0f;
-        }
+    if (heard.squeezed) {
+        squeeze(out, renderer.channels());
     }
-    if (const auto loudness = integratedLoudness(out, kSampleRate)) {
+    if (const auto loudness = integratedLoudness(out, kSampleRate, renderer.channels())) {
         const auto gain = static_cast<float>(std::pow(10.0, (kListeningLoudness - *loudness) / 20.0));
         for (float& value : out) {
             value *= gain;

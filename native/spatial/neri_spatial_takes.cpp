@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <future>
 
 namespace neri::spatial {
 namespace {
@@ -21,6 +22,8 @@ constexpr double kGateSeconds = 0.4;
 constexpr double kSilent = -70.0;
 constexpr double kRelativeGate = -10.0;
 constexpr double kOffset = -0.691;
+/** 左前、右前、中置、低音炮、左环绕、右环绕各算多少 */
+constexpr std::array<double, SpatialRenderer::kChannels> kChannelWeights{1.0, 1.0, 1.0, 0.0, 1.41, 1.41};
 
 /** 二阶滤波器，一个声道一个 */
 struct Biquad {
@@ -84,9 +87,10 @@ struct Rendered {
 
 using Sides = std::array<std::vector<float>, 2>;
 
-Rendered render(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste, float gain) {
-    SpatialRenderer renderer(map, kTakeRate, kBlock, Room::kOwn);
+Rendered render(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste, const Listener& listener, float gain) {
+    SpatialRenderer renderer(map, kTakeRate, kBlock, listener.room);
     renderer.season(taste);
+    renderer.hear(listener.ears);
     renderer.start(songSeconds);
     Sides quiet = in;
     for (auto& side : quiet) {
@@ -95,11 +99,12 @@ Rendered render(const std::shared_ptr<const SpatialMap>& map, const Sides& in, d
         }
     }
     const int frames = static_cast<int>(in[0].size());
-    Rendered out{std::vector<float>(static_cast<size_t>(frames) * 2), true};
+    const auto width = static_cast<size_t>(renderer.channels());
+    Rendered out{std::vector<float>(static_cast<size_t>(frames) * width), true};
     int got = 0;
     const auto collect = [&] {
         while (got < frames) {
-            const int part = renderer.pull(out.sound.data() + static_cast<ptrdiff_t>(got) * 2, frames - got);
+            const int part = renderer.pull(out.sound.data() + static_cast<size_t>(got) * width, frames - got);
             if (part == 0) {
                 return;
             }
@@ -117,11 +122,11 @@ Rendered render(const std::shared_ptr<const SpatialMap>& map, const Sides& in, d
 }
 
 /** 放轻到限幅器不动为止 */
-std::vector<float> renderUntouched(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste) {
+std::vector<float> renderUntouched(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste, const Listener& listener) {
     Rendered rendered{{}, false};
     float gain = kQuiet;
     for (int attempt = 0; attempt < kTries && !rendered.untouched; ++attempt, gain /= 2.0f) {
-        rendered = render(map, in, songSeconds, taste, gain);
+        rendered = render(map, in, songSeconds, taste, listener, gain);
     }
     return std::move(rendered.sound);
 }
@@ -139,18 +144,18 @@ std::optional<Sides> sidesOf(const std::shared_ptr<const SpatialMap>& map, const
 }
 
 /** 都去掉热身的 skipped 帧，再放到一样响：不超过 highest，也不超过起伏最大的那一份能放到的。没有声音时返回假 */
-bool level(std::vector<std::vector<float>>& sounds, size_t skipped, double highest) {
+bool level(std::vector<std::vector<float>>& sounds, int channels, size_t skipped, double highest) {
     std::vector<double> loudness;
     double target = highest;
     for (auto& sound : sounds) {
-        sound.erase(sound.begin(), sound.begin() + static_cast<ptrdiff_t>(skipped * 2));
+        sound.erase(sound.begin(), sound.begin() + static_cast<ptrdiff_t>(skipped * static_cast<size_t>(channels)));
         float peak = 0.0f;
         for (const float value : sound) {
             peak = std::max(peak, std::fabs(value));
         }
         // 先都放大到最响再量：太轻的段落不算进响度，各份放得不一样轻，漏掉的就不一样多
         scale(sound, peak > 0.0f ? kHighest / peak : 1.0);
-        const auto measured = integratedLoudness(sound, kTakeRate);
+        const auto measured = integratedLoudness(sound, kTakeRate, channels);
         if (!measured) {
             return false;
         }
@@ -167,18 +172,23 @@ size_t framesOf(double seconds) { return static_cast<size_t>(std::lround(std::ma
 
 } // namespace
 
-std::optional<double> integratedLoudness(const std::vector<float>& stereo, int sampleRate) {
+std::optional<double> integratedLoudness(const std::vector<float>& sound, int sampleRate, int channels) {
     const auto hop = static_cast<size_t>(kGateSeconds / 4.0 * sampleRate);
-    const size_t frames = stereo.size() / 2;
+    const auto width = static_cast<size_t>(channels);
+    const size_t frames = sound.size() / width;
     if (hop == 0 || frames < 4 * hop) {
         return std::nullopt;
     }
-    std::array<std::array<Biquad, 2>, 2> filters{{{brighter(sampleRate), lessBass(sampleRate)}, {brighter(sampleRate), lessBass(sampleRate)}}};
     std::vector<double> hops(frames / hop);
-    for (size_t i = 0; i < hops.size() * hop; ++i) {
-        for (size_t side = 0; side < 2; ++side) {
-            const double value = filters[side][1].next(filters[side][0].next(stereo[i * 2 + side]));
-            hops[i / hop] += value * value / static_cast<double>(4 * hop);
+    for (size_t channel = 0; channel < width; ++channel) {
+        const double weight = kChannelWeights[channel];
+        if (weight == 0.0) {
+            continue;
+        }
+        std::array<Biquad, 2> filters{brighter(sampleRate), lessBass(sampleRate)};
+        for (size_t i = 0; i < hops.size() * hop; ++i) {
+            const double value = filters[1].next(filters[0].next(sound[i * width + channel]));
+            hops[i / hop] += weight * value * value / static_cast<double>(4 * hop);
         }
     }
     std::vector<double> blocks;
@@ -219,10 +229,10 @@ std::optional<Takes> makeTakes(const std::shared_ptr<const SpatialMap>& map, con
     Taste taste;
     taste.way = Taste::Way::kPlaced;
     taste.calibrate = false;
-    sounds[kRoomTake] = renderUntouched(map, *in, songSeconds, taste);
+    sounds[kRoomTake] = renderUntouched(map, *in, songSeconds, taste, Listener{});
     taste.room = 0.0f;
-    sounds[kPlacedTake] = renderUntouched(map, *in, songSeconds, taste);
-    if (!level(sounds, skipped, 0.0)) {
+    sounds[kPlacedTake] = renderUntouched(map, *in, songSeconds, taste, Listener{});
+    if (!level(sounds, SpatialRenderer::kEars, skipped, 0.0)) {
         return std::nullopt;
     }
     Takes takes;
@@ -230,18 +240,46 @@ std::optional<Takes> makeTakes(const std::shared_ptr<const SpatialMap>& map, con
     return takes;
 }
 
+void squeeze(std::vector<float>& sound, int channels) {
+    if (channels == SpatialRenderer::kEars) {
+        for (size_t at = 0; at + 1 < sound.size(); at += 2) {
+            sound[at] = sound[at + 1] = (sound[at] + sound[at + 1]) / 2.0f;
+        }
+        return;
+    }
+    const auto half = static_cast<float>(std::sqrt(0.5));
+    for (size_t at = 0; at + 5 < sound.size(); at += SpatialRenderer::kChannels) {
+        float* frame = sound.data() + at;
+        frame[2] += (frame[0] + frame[1] + frame[4] + frame[5]) * half;
+        frame[0] = frame[1] = frame[4] = frame[5] = 0.0f;
+    }
+}
+
 std::optional<std::vector<std::vector<float>>> makeTasted(const std::shared_ptr<const SpatialMap>& map, const float* stereo, int frames, int sampleRate, double songSeconds, double lead,
-                                                          const std::vector<Taste>& tastes) {
+                                                          const std::vector<Heard>& wanted, const Listener& listener) {
     const size_t skipped = framesOf(lead);
     const auto in = lead < 0.0 ? std::nullopt : sidesOf(map, stereo, frames, sampleRate, skipped);
     if (!in) {
         return std::nullopt;
     }
-    std::vector<std::vector<float>> sounds;
-    for (const Taste& taste : tastes) {
-        sounds.push_back(renderUntouched(map, *in, songSeconds, taste));
+    const auto one = [&](const Heard& heard) {
+        auto sound = renderUntouched(map, *in, songSeconds, heard.taste, listener);
+        if (heard.squeezed) {
+            squeeze(sound, listener.channels());
+        }
+        return sound;
+    };
+    std::vector<std::future<std::vector<float>>> working;
+    working.reserve(wanted.size());
+    for (const Heard& heard : wanted) {
+        // 开不了线程时，等到要结果的时候再在这里算
+        working.push_back(std::async(one, std::cref(heard)));
     }
-    if (!level(sounds, skipped, kListeningLoudness)) {
+    std::vector<std::vector<float>> sounds;
+    for (auto& work : working) {
+        sounds.push_back(work.get());
+    }
+    if (!level(sounds, listener.channels(), skipped, kListeningLoudness)) {
         return std::nullopt;
     }
     return sounds;

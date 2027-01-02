@@ -1,6 +1,6 @@
 #pragma once
 
-#include "spatial/neri_spatial_renderer.h"
+#include "spatial/neri_spatial_takes.h"
 
 #include <vector>
 
@@ -29,11 +29,10 @@ constexpr int kSampleRate = 48000;
 constexpr int kSampleFrames = 131072;
 
 /**
- * 用 taste 渲染给两只耳朵的一遍，左右交错，一共 kSampleFrames 帧。怎么设置都一样响，不会因为更响就觉得更好
+ * 按 heard 渲染给 listener 的一遍，各声道交错，一共 kSampleFrames 帧。怎么设置都一样响，不会因为更响就觉得更好
  *
- * 走的就是放歌时的渲染，只是一定拆开摆、不按歌校准。squeezed 时全挤在正中，用来看人有没有在认真听。
- * 内存不够时抛出 std::bad_alloc
+ * 走的就是放歌时的渲染，只是一定拆开摆、不按歌校准。内存不够时抛出 std::bad_alloc
  */
-std::vector<float> sampleOf(Sample which, const Taste& taste, bool squeezed);
+std::vector<float> sampleOf(Sample which, const Heard& heard, const Listener& listener);
 
 } // namespace neri::spatial
