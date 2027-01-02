@@ -1744,8 +1744,8 @@ bool testMeasuredEarsAreChecked() {
     return true;
 }
 
-/** 量出来偏响的频段压回去，凹陷只补一点，没量到的低频不动 */
-bool testMeasuredEarsShapeTheVoice() {
+/** 正中的人声经过校准以后，中置那一路各组频段有多响 */
+std::array<double, kGroups> voiceLevels(const std::vector<float>& values, float tone) {
     const double rate = 48000.0;
     Stereo in;
     Random random(33);
@@ -1755,40 +1755,40 @@ bool testMeasuredEarsShapeTheVoice() {
     for (size_t i = 0; i < in[0].size(); ++i) {
         in[0][i] = in[1][i] = 0.1f * random.noise();
     }
-    const auto map = mapOf(in, kOnlyVoice, rate);
-    const auto levels = [&](const std::function<float(double)>& middle, float tone) {
-        SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
-        const auto values = madeUpEars(1000.0, middle);
-        renderer.hear(measuredEars(values.data(), values.size()));
-        Taste taste;
-        taste.tone = tone;
-        renderer.season(taste);
-        const auto out = renderAll(renderer, in);
-        const int size = windowSizeFor(rate);
-        neri::vocalsep::RealFft fft(size);
-        const auto bands = bandsOfBins(size, rate);
-        std::array<double, kGroups> sum{};
-        std::vector<float> block(static_cast<size_t>(size));
-        std::vector<float> re(block.size() / 2 + 1);
-        std::vector<float> im(re.size());
-        for (size_t from = 0; from + block.size() <= out.size() / 6; from += block.size()) {
-            for (size_t k = 0; k < block.size(); ++k) {
-                block[k] = out[(from + k) * 6 + 2] * static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / size));
-            }
-            fft.forward(block.data(), re.data(), im.data());
-            for (size_t bin = 0; bin < re.size(); ++bin) {
-                if (bands[bin] >= 0) {
-                    sum[groupOf(bands[bin])] += static_cast<double>(re[bin]) * re[bin] + static_cast<double>(im[bin]) * im[bin];
-                }
+    SpatialRenderer renderer(mapOf(in, kOnlyVoice, rate), rate, 1024, Room::kFromSystem);
+    renderer.hear(measuredEars(values.data(), values.size()));
+    Taste taste;
+    taste.tone = tone;
+    renderer.season(taste);
+    const auto out = renderAll(renderer, in);
+    const int size = windowSizeFor(rate);
+    neri::vocalsep::RealFft fft(size);
+    const auto bands = bandsOfBins(size, rate);
+    std::array<double, kGroups> sum{};
+    std::vector<float> block(static_cast<size_t>(size));
+    std::vector<float> re(block.size() / 2 + 1);
+    std::vector<float> im(re.size());
+    for (size_t from = 0; from + block.size() <= out.size() / 6; from += block.size()) {
+        for (size_t k = 0; k < block.size(); ++k) {
+            block[k] = out[(from + k) * 6 + 2] * static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / size));
+        }
+        fft.forward(block.data(), re.data(), im.data());
+        for (size_t bin = 0; bin < re.size(); ++bin) {
+            if (bands[bin] >= 0) {
+                sum[groupOf(bands[bin])] += static_cast<double>(re[bin]) * re[bin] + static_cast<double>(im[bin]) * im[bin];
             }
         }
-        return sum;
-    };
+    }
+    return sum;
+}
+
+/** 量出来偏响的频段压回去，凹陷只补一点，没量到的低频不动 */
+bool testMeasuredEarsShapeTheVoice() {
     const auto shaped = [](double hz) { return hz > 4000.0 && hz < 6500.0 ? 2.5f : hz > 9000.0 && hz < 12500.0 ? 0.1f : 1.0f; };
     const auto even = [](double) { return 1.0f; };
-    const auto before = levels(even, 1.0f);
-    const auto after = levels(shaped, 1.0f);
-    const auto asked = levels(even, 0.0f);
+    const auto before = voiceLevels(madeUpEars(1000.0, even), 1.0f);
+    const auto after = voiceLevels(madeUpEars(1000.0, shaped), 1.0f);
+    const auto asked = voiceLevels(madeUpEars(1000.0, even), 0.0f);
     for (int group = 0; group < kGroups; ++group) {
         const double hz = groupCentre(group);
         const double change = 10.0 * std::log10(after[group] / before[group]);
@@ -1802,6 +1802,44 @@ bool testMeasuredEarsShapeTheVoice() {
         if (hz > 300.0 && hz < 900.0) {
             CHECK(std::fabs(10.0 * std::log10(before[group] / asked[group])) < 0.2);
         }
+    }
+    return true;
+}
+
+/** 凭耳朵调的两段各管各的：都调低就都低，不会因为拉平起伏而互相抵消 */
+bool testTuningByEarAddsUp() {
+    const auto even = madeUpEars(1000.0, [](double) { return 1.0f; });
+    const auto with = [&](float presence, float treble) {
+        auto values = even;
+        values.insert(values.end(), {presence, treble});
+        return values;
+    };
+    const auto plain = voiceLevels(even, 1.0f);
+    for (const auto& [presence, treble] : {std::pair{-3.0f, -3.0f}, {2.0f, 0.0f}, {0.0f, 3.0f}}) {
+        const auto tuned = voiceLevels(with(presence, treble), 1.0f);
+        const auto half = voiceLevels(with(presence, treble), 0.5f);
+        const auto off = voiceLevels(with(presence, treble), 0.0f);
+        const auto unchecked = voiceLevels(even, 0.0f);
+        for (int group = 0; group < kGroups; ++group) {
+            const double hz = groupCentre(group);
+            const double wanted = hz < 1300.0 ? 0.0 : hz > 2500.0 && hz < 4300.0 ? presence : hz > 7300.0 && hz < 15000.0 ? treble : std::nan("");
+            if (hz < 200.0 || std::isnan(wanted)) {
+                continue;
+            }
+            CHECK(std::fabs(10.0 * std::log10(tuned[group] / plain[group]) - wanted) < 0.15);
+            // 音色校正调低一半，它也少一半；关掉就没有
+            CHECK(std::fabs(10.0 * std::log10(half[group] / plain[group]) - wanted / 2.0) < 0.15);
+            CHECK(std::fabs(10.0 * std::log10(off[group] / unchecked[group])) < 0.01);
+        }
+    }
+    const auto values = with(-3.0f, 1.0f);
+    const auto ears = measuredEars(values.data(), values.size());
+    CHECK(ears.has_value() && ears->presence == -3.0f && ears->treble == 1.0f);
+    CHECK(!measuredEars(values.data(), values.size() - 1));
+    for (const float bad : {7.0f, -7.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        const auto presence = with(bad, 0.0f);
+        const auto treble = with(0.0f, bad);
+        CHECK(!measuredEars(presence.data(), presence.size()) && !measuredEars(treble.data(), treble.size()));
     }
     return true;
 }
@@ -2330,6 +2368,7 @@ int main(int argc, char** argv) {
         {"odd tone is pulled back", testOddToneIsPulledBack},
         {"measured ears are checked", testMeasuredEarsAreChecked},
         {"measured ears shape the voice", testMeasuredEarsShapeTheVoice},
+        {"tuning by ear adds up", testTuningByEarAddsUp},
         {"measured ears are for the system", testMeasuredEarsAreForTheSystem},
         {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},
         {"the way can be chosen while playing", testTheWayCanBeChosenWhilePlaying},
