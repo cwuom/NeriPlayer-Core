@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <utility>
 
 namespace neri::spatial {
 namespace {
@@ -26,15 +27,17 @@ constexpr double kVoiceFrom = 300.0;
 constexpr double kVoiceTo = 4000.0;
 /** 只有人声或者只有伴奏的地方也算一点，纯音乐才挑得出来 */
 constexpr double kAlone = 0.2;
+/** 从头再放时淡出再淡入这么久 */
+constexpr double kFade = 0.5;
 /** 前奏和尾奏不挑：开头、结尾各跳过这么多 */
 constexpr double kEdge = 0.1;
 
 /** 一个频带里两只耳朵各有多少能量，和两边的互相关 */
-struct Heard {
+struct EarBand {
     std::array<double, kEars> energy{};
     double alike = 0.0;
 };
-using Moment = std::array<Heard, kGroups>;
+using Moment = std::array<EarBand, kGroups>;
 
 /** 每只耳朵一格一格地变成频谱，相邻 kTogether 格合成一段 */
 std::vector<Moment> momentsOf(const std::vector<float>& sound, int sampleRate) {
@@ -62,7 +65,7 @@ std::vector<Moment> momentsOf(const std::vector<float>& sound, int sampleRate) {
             if (bands[bin] < 0) {
                 continue;
             }
-            Heard& band = out.back()[static_cast<size_t>(groupOf(bands[bin]))];
+            EarBand& band = out.back()[static_cast<size_t>(groupOf(bands[bin]))];
             for (size_t ear = 0; ear < kEars; ++ear) {
                 band.energy[ear] += static_cast<double>(re[ear][bin]) * re[ear][bin] + static_cast<double>(im[ear][bin]) * im[ear][bin];
             }
@@ -72,8 +75,22 @@ std::vector<Moment> momentsOf(const std::vector<float>& sound, int sampleRate) {
     return out;
 }
 
+/** 换成 16 位；首尾各淡 fade 帧 */
+std::vector<int16_t> packed(const std::vector<float>& sound, int channels, size_t fade) {
+    const auto width = static_cast<size_t>(channels);
+    const size_t frames = sound.size() / width;
+    std::vector<int16_t> out(sound.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        const size_t frame = i / width;
+        const size_t edge = std::min(frame, frames - 1 - frame) + 1;
+        const float part = edge < fade ? static_cast<float>(edge) / static_cast<float>(fade) : 1.0f;
+        out[i] = static_cast<int16_t>(std::lround(std::clamp(sound[i] * part, -1.0f, 1.0f) * 32767.0f));
+    }
+    return out;
+}
+
 /** 两只耳朵听到的有多不像，换算成刚刚听得出来的几倍 */
-double spreadOf(const Heard& band, double quiet) {
+double spreadOf(const EarBand& band, double quiet) {
     return std::acos(std::clamp(band.alike / std::sqrt((band.energy[0] + quiet) * (band.energy[1] + quiet)), -1.0, 1.0)) / kAngle;
 }
 
@@ -84,7 +101,7 @@ double heardApart(const std::vector<float>& first, const std::vector<float>& sec
     const std::vector<Moment> other = momentsOf(second, sampleRate);
     double loudest = 0.0;
     for (const Moment& moment : one) {
-        for (const Heard& band : moment) {
+        for (const EarBand& band : moment) {
             loudest = std::max({loudest, band.energy[0], band.energy[1]});
         }
     }
@@ -93,8 +110,8 @@ double heardApart(const std::vector<float>& first, const std::vector<float>& sec
     double weights = 0.0;
     for (size_t at = 0; quiet > 0.0 && at < std::min(one.size(), other.size()); ++at) {
         for (size_t band = 0; band < kGroups; ++band) {
-            const Heard& a = one[at][band];
-            const Heard& b = other[at][band];
+            const EarBand& a = one[at][band];
+            const EarBand& b = other[at][band];
             double level = 0.0;
             for (size_t ear = 0; ear < kEars; ++ear) {
                 level += std::fabs(10.0 * std::log10((a.energy[ear] + quiet) / (b.energy[ear] + quiet))) / kEars;
@@ -135,6 +152,37 @@ double liveliestPart(const SpatialMap& map, double seconds) {
         best = worth(from) > worth(best) ? from : best;
     }
     return best * kFramesPerCell * kFrameSeconds;
+}
+
+std::optional<Trial> makeTrial(const std::shared_ptr<const SpatialMap>& map, const float* stereo, int frames, int sampleRate, double songSeconds, double lead, const std::array<Heard, 2>& wanted,
+                               const Listener& listener, double least) {
+    const auto render = [&](const Listener& who) { return makeTasted(map, stereo, frames, sampleRate, songSeconds, lead, {wanted[0], wanted[1]}, who); };
+    auto sounds = render({});
+    if (!sounds) {
+        return std::nullopt;
+    }
+    Trial trial;
+    trial.apart = heardApart((*sounds)[0], (*sounds)[1], kTakeRate);
+    if (trial.apart < least) {
+        return trial;
+    }
+    if (listener.room != Room::kOwn) {
+        sounds = render(listener);
+    }
+    for (size_t i = 0; sounds && i < trial.sounds.size(); ++i) {
+        trial.sounds[i] = packed((*sounds)[i], listener.channels(), static_cast<size_t>(kFade * kTakeRate));
+    }
+    return sounds ? std::optional(std::move(trial)) : std::nullopt;
+}
+
+Trial makeTrial(Sample which, const std::array<Heard, 2>& wanted, const Listener& listener, double least) {
+    Trial trial;
+    trial.apart = heardApart(sampleOf(which, wanted[0], {}), sampleOf(which, wanted[1], {}), kSampleRate);
+    for (size_t i = 0; trial.apart >= least && i < trial.sounds.size(); ++i) {
+        // 自带的声音首尾本来就接得上
+        trial.sounds[i] = packed(sampleOf(which, wanted[i], listener), listener.channels(), 0);
+    }
+    return trial;
 }
 
 } // namespace neri::spatial

@@ -2605,6 +2605,37 @@ bool testDifferenceIsWhatEarsHear() {
     return true;
 }
 
+/** 一道题：听得出差别才给两种声音，一样长，首尾淡到没有；交给系统的是六个声道 */
+bool testATrialIsOnlyGivenWhenItCanBeHeard() {
+    const Stereo in = add(middleVoice(48000 * 5, 48000.0), wideBacking(48000 * 5, 48000.0));
+    const auto sound = interleaved(in);
+    const int frames = static_cast<int>(in[0].size());
+    const auto map = mapOf(in, kHalfVoice);
+    Taste brighter;
+    brighter.high = 6.0f;
+    Taste hardly;
+    hardly.high = 0.2f;
+    const auto make = [&](const Taste& other, const Listener& who) { return makeTrial(map, sound.data(), frames, 48000, 0.0, 1.0, {Heard{}, Heard{other}}, who, 0.5); };
+    const auto clear = make(brighter, {});
+    CHECK(clear.has_value() && clear->apart > 0.5);
+    for (const auto& each : clear->sounds) {
+        CHECK(each.size() == static_cast<size_t>(48000 * 4) * 2);
+        CHECK(std::abs(each[0]) < 40 && std::abs(each[each.size() - 1]) < 40);
+        CHECK(std::any_of(each.begin(), each.end(), [](int16_t value) { return std::abs(value) > 3000; }));
+    }
+    CHECK(clear->sounds[0] != clear->sounds[1]);
+    const auto system = make(brighter, {Room::kFromSystem});
+    CHECK(system.has_value() && system->apart == clear->apart);
+    CHECK(system->sounds[1].size() == static_cast<size_t>(48000 * 4) * 6);
+    const auto same = make(hardly, {});
+    CHECK(same.has_value() && same->apart < 0.5 && same->sounds[0].empty() && same->sounds[1].empty());
+    CHECK(!makeTrial(nullptr, sound.data(), frames, 48000, 0.0, 1.0, {Heard{}, Heard{brighter}}, {}, 0.5));
+    const Trial beat = makeTrial(Sample::kBeat, {Heard{}, Heard{brighter}}, {}, 0.1);
+    CHECK(beat.sounds[0].size() == static_cast<size_t>(kSampleFrames) * 2 && beat.sounds[1].size() == beat.sounds[0].size());
+    CHECK(makeTrial(Sample::kBeat, {Heard{}, Heard{}}, {}, 0.1).sounds[0].empty());
+    return true;
+}
+
 /** 挑的是有人唱、有伴奏、又响的那一段；太短的歌从头开始 */
 bool testTheLiveliestPartIsChosen() {
     constexpr double kRate = 44100.0;
@@ -3097,6 +3128,7 @@ int main(int argc, char** argv) {
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
         {"tasted excerpts can be left to the system", testTastedExcerptsCanBeLeftToTheSystem},
         {"difference is what ears hear", testDifferenceIsWhatEarsHear},
+        {"a trial is only given when it can be heard", testATrialIsOnlyGivenWhenItCanBeHeard},
         {"the liveliest part is chosen", testTheLiveliestPartIsChosen},
         {"loudness follows the standard", testLoudnessFollowsTheStandard},
         {"takes are written as wav", testTakesAreWrittenAsWav},
