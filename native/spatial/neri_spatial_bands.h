@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 namespace neri::spatial {
@@ -49,8 +50,20 @@ struct Ear {
 
 const std::array<Ear, kFineBands>& earTable();
 
+/** 在用户自己的手机和耳机上量出来的。耳机没塞进耳朵，低音漏掉了，from 以下量不准，那里用 earTable 顶着、不补音色 */
+struct MeasuredEars {
+    std::array<Ear, kFineBands> bands;
+    double from;
+};
+/** 每段依次是 centre、front、side、frontPair、sidePair、centreFrontRe、sameRe、acrossRe；没量到的低频全是 0 */
+constexpr int kMeasuredParts = 8;
+/** values 一共 kFineBands * kMeasuredParts 个；数量不对、有坏值，或者 1.5 kHz 以上有没量到的，返回空 */
+std::optional<MeasuredEars> measuredEars(const float* values, size_t count);
+
 /** 音色最多补多少 dB，超出的不硬补 */
 constexpr float kToneLimit = 6.0f;
+/** 量出来的凹陷最多补这么多：头一转凹陷就换了频率，补多了反而尖 */
+constexpr float kMeasuredLift = 2.0f;
 /** 没分析过的歌，当它左右有这么像 */
 float usualSame(int group);
 

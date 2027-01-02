@@ -375,6 +375,16 @@ void SpatialRenderer::season(const Taste& taste) {
     }
 }
 
+void SpatialRenderer::hear(const MeasuredEars& ears) {
+    if (direct_) {
+        return;
+    }
+    measured_ = ears;
+    if (valid_) {
+        prepareTone();
+    }
+}
+
 bool SpatialRenderer::place(std::shared_ptr<const SpatialMap> map) {
     if (!valid_ || map_ != nullptr || map == nullptr || map->cells() == 0) {
         return false;
@@ -418,11 +428,14 @@ void SpatialRenderer::prepareTone() {
     }
     const auto drumsBack = [&](double hz) { return taste_.drumsBehind * risingBetween(hz, kPlacedFrom, kPlacedFull); };
     const auto centred = [&](double hz) { return direct_ ? 1.0f : taste_.centre * centredAt(hz); };
-    const auto& ears = direct_ ? ownEarTable() : earTable();
+    const auto& ears = direct_ ? ownEarTable() : measured_ ? measured_->bands : earTable();
+    // 量得准的地方才按量出来的补，交界处慢慢过渡
+    const auto known = [&](double hz) { return measured_ ? risingBetween(hz, measured_->from, measured_->from * 1.4) : 1.0f; };
     std::array<float, kGroups> middle{};
     std::array<float, kGroups> front{};
     std::array<float, kGroups> plain{};
     std::array<float, kGroups> flat{};
+    std::array<float, kGroups> most{};
     std::array<Around, kGroups> around{};
     for (int group = 0; group < kGroups; ++group) {
         const auto sound = [&](Place place) { return map_ != nullptr ? map_->sounds()[place][group] : PlaceSound{}; };
@@ -460,10 +473,12 @@ void SpatialRenderer::prepareTone() {
             sum.room += wall * wall * sent_.others * sent_.others;
         }
         const auto count = static_cast<float>(members);
-        const auto backTo = [&](float power) { return std::clamp(std::sqrt(count / std::max(power, 1e-6f)), 1.0f / limit, limit); };
+        const float sure = known(groupCentre(group));
+        most[group] = measured_ ? gainOf(kToneLimit + (kMeasuredLift - kToneLimit) * sure) : limit;
+        const auto backTo = [&](float power) { return std::clamp(std::sqrt(count / std::max(power, 1e-6f)), 1.0f / limit, most[group]); };
         const float whole = backTo(wholes);
         // 不补音色时，各处之间的比例还是要对，只去掉共同的那一份
-        flat[group] = std::pow(whole, taste_.tone - 1.0f);
+        flat[group] = std::pow(whole, taste_.tone * sure - 1.0f);
         plain[group] = whole * flat[group];
         const auto toneFor = [&](Place place, float power) { return sound(place).part > 0.0f ? flat[group] * backTo(power) : plain[group]; };
         front[group] = toneFor(kFront, fronts);
@@ -492,6 +507,7 @@ void SpatialRenderer::prepareTone() {
         const auto mix = [&](float Around::*part) { return around[at.low].*part + (around[at.high].*part - around[at.low].*part) * at.weight; };
         around_[band] = {mix(&Around::front), mix(&Around::back), mix(&Around::cross), mix(&Around::room)};
         flat_[band] = at(flat);
+        most_[band] = at(most);
     }
     const auto bins = static_cast<size_t>(size_ / 2 + 1);
     for (std::vector<float>* each : {&wall_, &plain_, &past_, &near_, &clear_, &shelf_, &tone_, &centred_, &drumsFront_, &drumsBack_, &lean_[0][0], &lean_[0][1], &lean_[1][0], &lean_[1][1]}) {
@@ -643,7 +659,7 @@ void SpatialRenderer::shapePlaces(double at) {
         const float behind = std::min(kMostBehind, taste_.behind * now([&](int cell) { return map_->behind(cell, band); }));
         const Around& ear = around_[band];
         const float power = (1.0f - behind) * ear.front + behind * ear.back + std::sqrt(behind * (1.0f - behind)) * ear.cross + ear.room;
-        const float tone = others * flat_[band] * std::clamp(1.0f / std::sqrt(std::max(power, 1e-6f)), 1.0f / limit, limit);
+        const float tone = others * flat_[band] * std::clamp(1.0f / std::sqrt(std::max(power, 1e-6f)), 1.0f / limit, most_[band]);
         shares[kCentreLane][band] = middle * (fineCentre(band) > kLiftFrom ? voice * gainOf(-calmAt(fineCentre(band), lift)) : bass);
         shares[kFrontLane][band] = (1.0f - middle - around) * drums;
         shares[kRestLane][band] = shares[kFrontLane][band] + around * others;

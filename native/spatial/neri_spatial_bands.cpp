@@ -78,4 +78,58 @@ const std::array<Ear, kFineBands>& earTable() {
     return table;
 }
 
+namespace {
+
+/** 这一段量到了，而且数值说得通：两路互相加强的部分不会比它们自己还大 */
+bool plausible(const Ear& ear) {
+    constexpr float kMost = 100.0f;
+    constexpr float kSlack = 1.2f;
+    for (const float power : {ear.centre, ear.front, ear.side}) {
+        if (!(power > 1.0f / kMost && power < kMost)) {
+            return false;
+        }
+    }
+    const auto within = [&](float pair, float a, float b) { return std::fabs(pair) <= kSlack * std::sqrt(a * b); };
+    return within(ear.frontPair, ear.front, ear.front) && within(ear.sidePair, ear.side, ear.side) && within(ear.centreFrontRe, ear.centre, ear.front) &&
+           within(ear.sameRe, ear.front, ear.side) && within(ear.acrossRe, ear.front, ear.side);
+}
+
+} // namespace
+
+std::optional<MeasuredEars> measuredEars(const float* values, size_t count) {
+    constexpr double kLatest = 1500.0;
+    if (values == nullptr || count != static_cast<size_t>(kFineBands) * kMeasuredParts) {
+        return std::nullopt;
+    }
+    MeasuredEars out{earTable(), 0.0};
+    int first = 0;
+    while (first < kFineBands && values[static_cast<size_t>(first) * kMeasuredParts] == 0.0f) {
+        ++first;
+    }
+    if (first == kFineBands || fineEdges()[static_cast<size_t>(first)] > kLatest) {
+        return std::nullopt;
+    }
+    out.from = fineEdges()[static_cast<size_t>(first)];
+    double level = 0.0;
+    for (int band = first; band < kFineBands; ++band) {
+        const float* from = values + static_cast<size_t>(band) * kMeasuredParts;
+        Ear& ear = out.bands[static_cast<size_t>(band)];
+        ear = Ear{from[0], from[1], from[2], from[3], from[4], from[5], 0.0f, 0.0f, 0.0f, from[6], 0.0f, from[7], 0.0f};
+        if (!plausible(ear)) {
+            return std::nullopt;
+        }
+        // 左右像平常的歌时，两边的声音到耳边有多响
+        level += std::log(std::max(ear.front + usualSame(groupOf(band)) * ear.frontPair, 0.01f));
+    }
+    // 只抹平高低起伏，整体响度和低音与高音的比例照系统原来的
+    const auto even = static_cast<float>(std::exp(-level / (kFineBands - first)));
+    for (int band = first; band < kFineBands; ++band) {
+        Ear& ear = out.bands[static_cast<size_t>(band)];
+        for (float Ear::*part : {&Ear::centre, &Ear::front, &Ear::side, &Ear::frontPair, &Ear::sidePair, &Ear::centreFrontRe, &Ear::sameRe, &Ear::acrossRe}) {
+            ear.*part *= even;
+        }
+    }
+    return out;
+}
+
 } // namespace neri::spatial

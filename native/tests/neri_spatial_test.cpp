@@ -1724,6 +1724,124 @@ bool testRunningOutOfMemoryIsReported() {
     return true;
 }
 
+/** 一份量出来的数据：from 以下没量到，以上每处都一样响、互不相干，中置的响度由 middle 决定 */
+std::vector<float> madeUpEars(double from, const std::function<float(double)>& middle) {
+    std::vector<float> values(static_cast<size_t>(kFineBands) * kMeasuredParts, 0.0f);
+    for (int band = 0; band < kFineBands; ++band) {
+        if (fineCentre(band) >= from) {
+            float* row = values.data() + static_cast<size_t>(band) * kMeasuredParts;
+            row[0] = middle(fineCentre(band));
+            row[1] = row[2] = 1.0f;
+        }
+    }
+    return values;
+}
+
+bool testMeasuredEarsAreChecked() {
+    const auto even = [](double) { return 1.0f; };
+    const auto good = madeUpEars(1000.0, even);
+    const auto ears = measuredEars(good.data(), good.size());
+    CHECK(ears.has_value() && ears->from > 900.0 && ears->from < 1100.0);
+    // 没量到的低频用原来的顶着
+    CHECK(ears->bands[0].centre == earTable()[0].centre);
+    CHECK(!measuredEars(nullptr, good.size()));
+    CHECK(!measuredEars(good.data(), good.size() - 1));
+    const auto late = madeUpEars(3000.0, even);
+    CHECK(!measuredEars(late.data(), late.size()));
+    const std::vector<float> nothing(good.size(), 0.0f);
+    CHECK(!measuredEars(nothing.data(), nothing.size()));
+    for (const float bad : {0.0f, -1.0f, 1e6f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        auto broken = good;
+        broken[static_cast<size_t>(kFineBands - 5) * kMeasuredParts + 1] = bad;
+        CHECK(!measuredEars(broken.data(), broken.size()));
+    }
+    // 互相加强的部分比两路自己还大，说不通
+    auto odd = good;
+    odd[static_cast<size_t>(kFineBands - 5) * kMeasuredParts + 3] = 2.0f;
+    CHECK(!measuredEars(odd.data(), odd.size()));
+    return true;
+}
+
+/** 量出来偏响的频段压回去，凹陷只补一点，没量到的低频不动 */
+bool testMeasuredEarsShapeTheVoice() {
+    const double rate = 48000.0;
+    Stereo in;
+    Random random(33);
+    for (auto& channel : in) {
+        channel.resize(static_cast<size_t>(rate * 4));
+    }
+    for (size_t i = 0; i < in[0].size(); ++i) {
+        in[0][i] = in[1][i] = 0.1f * random.noise();
+    }
+    const auto map = mapOf(in, kOnlyVoice, rate);
+    const auto levels = [&](const std::function<float(double)>& middle, float tone) {
+        SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
+        const auto values = madeUpEars(1000.0, middle);
+        renderer.hear(*measuredEars(values.data(), values.size()));
+        Taste taste;
+        taste.tone = tone;
+        renderer.season(taste);
+        const auto out = renderAll(renderer, in);
+        const int size = windowSizeFor(rate);
+        neri::vocalsep::RealFft fft(size);
+        const auto bands = bandsOfBins(size, rate);
+        std::array<double, kGroups> sum{};
+        std::vector<float> block(static_cast<size_t>(size));
+        std::vector<float> re(block.size() / 2 + 1);
+        std::vector<float> im(re.size());
+        for (size_t from = 0; from + block.size() <= out.size() / 6; from += block.size()) {
+            for (size_t k = 0; k < block.size(); ++k) {
+                block[k] = out[(from + k) * 6 + 2] * static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(k) / size));
+            }
+            fft.forward(block.data(), re.data(), im.data());
+            for (size_t bin = 0; bin < re.size(); ++bin) {
+                if (bands[bin] >= 0) {
+                    sum[groupOf(bands[bin])] += static_cast<double>(re[bin]) * re[bin] + static_cast<double>(im[bin]) * im[bin];
+                }
+            }
+        }
+        return sum;
+    };
+    const auto shaped = [](double hz) { return hz > 4000.0 && hz < 6500.0 ? 2.5f : hz > 9000.0 && hz < 12500.0 ? 0.1f : 1.0f; };
+    const auto even = [](double) { return 1.0f; };
+    const auto before = levels(even, 1.0f);
+    const auto after = levels(shaped, 1.0f);
+    const auto asked = levels(even, 0.0f);
+    for (int group = 0; group < kGroups; ++group) {
+        const double hz = groupCentre(group);
+        const double change = 10.0 * std::log10(after[group] / before[group]);
+        if (hz > 4600.0 && hz < 5700.0) {
+            CHECK(std::fabs(change + 4.0) < 0.4);
+        } else if (hz > 10000.0 && hz < 11400.0) {
+            CHECK(std::fabs(change - kMeasuredLift) < 0.3);
+        } else if (hz > 300.0 && hz < 3300.0) {
+            CHECK(std::fabs(change) < 0.2);
+        }
+        if (hz > 300.0 && hz < 900.0) {
+            CHECK(std::fabs(10.0 * std::log10(before[group] / asked[group])) < 0.2);
+        }
+    }
+    return true;
+}
+
+/** 自己渲染时头部数据是已知的，给了量出来的也不用 */
+bool testMeasuredEarsAreForTheSystem() {
+    const double rate = 48000.0;
+    const Stereo in = add(middleVoice(static_cast<size_t>(rate * 2), rate), wideBacking(static_cast<size_t>(rate * 2), rate));
+    const auto map = mapOf(in, kHalfVoice, rate);
+    const auto values = madeUpEars(1000.0, [](double hz) { return hz > 4000.0 ? 3.0f : 1.0f; });
+    const auto ears = measuredEars(values.data(), values.size());
+    for (const Room room : {Room::kOwn, Room::kFromSystem}) {
+        SpatialRenderer usual(map, rate, 1024, room);
+        SpatialRenderer told(map, rate, 1024, room);
+        const long before = allocations.load();
+        told.hear(*ears);
+        CHECK(allocations.load() == before);
+        CHECK((renderAll(usual, in) == renderAll(told, in)) == (room == Room::kOwn));
+    }
+    return true;
+}
+
 /** 坏掉的采样只当成静音，前后的声音和整首的分析都不受影响 */
 bool testBrokenSamplesActLikeSilence() {
     const auto weights = madeUpWeights(16, 2);
@@ -2151,6 +2269,9 @@ int main(int argc, char** argv) {
         {"balance keeps the loudness", testBalanceKeepsTheLoudness},
         {"balance is the same all song long", testBalanceIsTheSameAllSongLong},
         {"odd tone is pulled back", testOddToneIsPulledBack},
+        {"measured ears are checked", testMeasuredEarsAreChecked},
+        {"measured ears shape the voice", testMeasuredEarsShapeTheVoice},
+        {"measured ears are for the system", testMeasuredEarsAreForTheSystem},
         {"wide songs keep some of the recording", testWideSongsKeepSomeOfTheRecording},
         {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},
         {"the way can be chosen while playing", testTheWayCanBeChosenWhilePlaying},
