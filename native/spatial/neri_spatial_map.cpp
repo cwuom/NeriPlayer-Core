@@ -12,10 +12,11 @@ namespace {
 constexpr std::array<uint8_t, 4> kMagic{'N', 'S', 'P', '2'};
 /** 标志、版本、格数、校验和 */
 constexpr size_t kHeaderSize = 16;
-constexpr size_t kRecipeSize = 11;
+constexpr size_t kRecipeSize = 11 + 2 * kStrengths;
 constexpr size_t kSoundSize = 3 * kPlaces * kGroups;
 constexpr float kRoomStep = 0.25f;
 constexpr float kShelfStep = 0.1f;
+constexpr float kRisePerByte = 0.025f;
 /** 几乎清唱的地方压人声时，剩下的那一点伴奏最多抬这么多 dB */
 constexpr float kMostBacking = 3.0f;
 /** 从哪里开始少抬人声，到哪里只抬一半 */
@@ -24,6 +25,9 @@ constexpr double kCalmFull = 2500.0;
 /** 这以下的人声和贝斯慢慢改成照原曲放在前面两侧 */
 constexpr double kCentredFrom = 120.0;
 constexpr float kOpenStep = 0.05f;
+/** 低音和高音在这里正好加一半 */
+constexpr double kLowAt = 180.0;
+constexpr double kHighAt = 4500.0;
 
 void put32(std::vector<uint8_t>& out, uint32_t value) {
     for (int shift = 0; shift < 32; shift += 8) {
@@ -60,6 +64,11 @@ void putSide(std::vector<uint8_t>& out, const Recipe& recipe, const PlaceSounds&
     out.push_back(byteOf(recipe.sung * 255.0f));
     out.push_back(byteOf(recipe.topMiddle / kShelfStep + 128.0f));
     out.push_back(byteOf(recipe.topEar / kShelfStep + 128.0f));
+    for (const Rises* rises : {&recipe.middleRises, &recipe.earRises}) {
+        for (const float rise : *rises) {
+            out.push_back(byteOf(rise / kRisePerByte));
+        }
+    }
     for (const auto& place : sounds) {
         for (const PlaceSound& sound : place) {
             out.push_back(byteOf(sound.lean * 127.0f + 128.0f));
@@ -81,7 +90,12 @@ void getSide(const uint8_t* data, Recipe& recipe, PlaceSounds& sounds) {
     recipe.sung = static_cast<float>(data[8]) / 255.0f;
     recipe.topMiddle = (static_cast<float>(data[9]) - 128.0f) * kShelfStep;
     recipe.topEar = (static_cast<float>(data[10]) - 128.0f) * kShelfStep;
-    data += kRecipeSize;
+    data += 11;
+    for (Rises* rises : {&recipe.middleRises, &recipe.earRises}) {
+        for (float& rise : *rises) {
+            rise = static_cast<float>(*data++) * kRisePerByte;
+        }
+    }
     for (auto& place : sounds) {
         for (PlaceSound& sound : place) {
             sound.lean = (static_cast<float>(data[0]) - 128.0f) / 127.0f;
@@ -171,6 +185,25 @@ Balance balanceOf(float more, float sung) {
     const float most = std::pow(10.0f, kMostBacking / 20.0f);
     const float backing = 1.0f / std::sqrt(sung * apart * apart + 1.0f - sung);
     return backing <= most ? Balance{apart * backing, backing} : Balance{std::sqrt((1.0f - (1.0f - sung) * most * most) / sung), most};
+}
+
+float shelfAt(double hz, float low, float high) {
+    const double deep = hz / kLowAt * hz / kLowAt;
+    const double bright = hz / kHighAt * hz / kHighAt;
+    return low * static_cast<float>(1.0 / (1.0 + deep)) + high * static_cast<float>(bright / (1.0 + bright));
+}
+
+float riseOf(const Rises& rises, const Rises& powers) {
+    // 从单独加 kRiseStep 涨了多少，倒推它在最响的地方占几成；一起加时各份相加
+    static const float kFull = std::pow(10.0f, kRiseStep / 10.0f) - 1.0f;
+    const auto grown = [&](int from, int to) {
+        float sum = 1.0f;
+        for (int i = from; i < to; ++i) {
+            sum += (std::pow(10.0f, rises[i] / 10.0f) - 1.0f) / kFull * std::max(0.0f, powers[i] - 1.0f);
+        }
+        return sum;
+    };
+    return 10.0f * std::log10(grown(kVoiceStrength, kLowStrength) * grown(kLowStrength, kStrengths));
 }
 
 float calmAt(double hz, float lift) {

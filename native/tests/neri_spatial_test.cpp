@@ -236,6 +236,11 @@ Scene randomScene(Random& random, int cells) {
     scene.recipe.sung = static_cast<float>(random.next() % 256u) / 255.0f;
     scene.recipe.topMiddle = (static_cast<float>(random.next() % 200u) - 100.0f) * 0.1f;
     scene.recipe.topEar = (static_cast<float>(random.next() % 200u) - 100.0f) * 0.1f;
+    for (Rises* rises : {&scene.recipe.middleRises, &scene.recipe.earRises}) {
+        for (float& rise : *rises) {
+            rise = static_cast<float>(random.next() % 241u) * 0.025f;
+        }
+    }
     scene.recipe.plain = random.next() % 2u == 0;
     scene.recipe.low = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
     scene.recipe.high = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
@@ -277,6 +282,10 @@ bool testMapRoundTrip() {
     CHECK(std::fabs(map->recipe().sung - scene.recipe.sung) < 0.001f);
     CHECK(std::fabs(map->recipe().topMiddle - scene.recipe.topMiddle) < 0.001f);
     CHECK(std::fabs(map->recipe().topEar - scene.recipe.topEar) < 0.001f);
+    for (int strength = 0; strength < kStrengths; ++strength) {
+        CHECK(std::fabs(map->recipe().middleRises[strength] - scene.recipe.middleRises[strength]) < 0.001f);
+        CHECK(std::fabs(map->recipe().earRises[strength] - scene.recipe.earRises[strength]) < 0.001f);
+    }
     CHECK(std::fabs(map->recipe().near - scene.recipe.near) < 0.003f);
     for (int place = 0; place < kPlaces; ++place) {
         for (int group = 0; group < kGroups; ++group) {
@@ -1940,6 +1949,73 @@ bool testLoudSongNeverClips() {
     return true;
 }
 
+/** 加大一样声音时，别的只让出它真正需要的地方：鼓很小的歌加鼓，人声几乎不变小 */
+bool testMoreOfOneSoundHardlyLowersTheRest() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    Stereo song = middleVoice(frames, rate);
+    for (auto& channel : song) {
+        for (float& value : channel) {
+            value = std::clamp(value * 6.0f, -1.0f, 1.0f);
+        }
+    }
+    const auto heard = listen(song, rate);
+    const auto risesOf = [&](const Mix& mix) { return sceneOf(*heard, evenShares(*heard, mix)).recipe; };
+    constexpr Mix kFewDrums{0.9f, 0.1f};
+    const Recipe few = risesOf(kFewDrums);
+    const Recipe only = risesOf(kOnlyDrums);
+    CHECK(few.earRises[kDrumsStrength] < 1.0f && few.middleRises[kDrumsStrength] == 0.0f);
+    CHECK(few.earRises[kVoiceStrength] > 5.0f && few.middleRises[kVoiceStrength] > 5.0f);
+    CHECK(few.earRises[kOthersStrength] == 0.0f && few.earRises[kBassStrength] < 0.3f);
+    CHECK(std::fabs(only.earRises[kDrumsStrength] - kRiseStep) < 0.05f && only.earRises[kVoiceStrength] == 0.0f);
+    // 这段声音都在 440 Hz 以上，加低音只多一点
+    CHECK(few.earRises[kLowStrength] < 2.0f);
+    for (const Room room : {Room::kFromSystem, Room::kOwn}) {
+        const auto voiceAt = [&](float drums, float low) {
+            SpatialRenderer renderer(decode(sceneOf(*heard, evenShares(*heard, kFewDrums))), rate, 1024, room);
+            Taste taste;
+            taste.way = Taste::Way::kPlaced;
+            taste.drums = drums;
+            taste.low = low;
+            renderer.season(taste);
+            renderer.start(0.0);
+            const auto out = renderAll(renderer, song);
+            return std::pair{10.0 * std::log10(power(out, room == Room::kOwn ? 0 : 2, 0, renderer.channels())), renderer.lowestGain()};
+        };
+        const auto usual = voiceAt(0.0f, 0.0f);
+        const auto drummed = voiceAt(6.0f, 0.0f);
+        const auto both = voiceAt(6.0f, 6.0f);
+        CHECK(usual.first - drummed.first < 1.5 && usual.first - both.first < 2.5);
+        // 余量留得少了，也不能变成靠限幅器压
+        CHECK(drummed.second > 0.8f && both.second > 0.8f);
+    }
+    return true;
+}
+
+bool testRisesAddUp() {
+    const Rises rises{3.0f, 2.0f, 0.0f, 6.0f, 1.0f, 0.5f};
+    const float full = std::pow(10.0f, kRiseStep / 10.0f);
+    Rises same;
+    same.fill(1.0f);
+    CHECK(riseOf(rises, same) == 0.0f);
+    float all = 0.0f;
+    for (int strength = 0; strength < kStrengths; ++strength) {
+        Rises one = same;
+        one[strength] = full;
+        CHECK(std::fabs(riseOf(rises, one) - rises[strength]) < 0.01f);
+        one[strength] = 0.25f;
+        CHECK(riseOf(rises, one) == 0.0f);
+        all += rises[strength];
+    }
+    Rises both = same;
+    both[kVoiceStrength] = both[kDrumsStrength] = full;
+    CHECK(riseOf(rises, both) > 3.0f && riseOf(rises, both) < 5.0f);
+    Rises every;
+    every.fill(full);
+    CHECK(riseOf(rises, every) < all);
+    return true;
+}
+
 /** 响的歌从头到尾留一样多的余量，不靠限幅器一下一下地压；自己调高了低音也一样 */
 bool testLoudSongKeepsRoom() {
     const double rate = 44100.0;
@@ -2309,6 +2385,8 @@ int main(int argc, char** argv) {
         {"odd inputs stay harmless", testOddInputsStayHarmless},
         {"loud song never clips", testLoudSongNeverClips},
         {"loud song keeps room", testLoudSongKeepsRoom},
+        {"more of one sound hardly lowers the rest", testMoreOfOneSoundHardlyLowersTheRest},
+        {"rises add up", testRisesAddUp},
         {"limiter keeps its pace", testLimiterKeepsItsPace},
         {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},

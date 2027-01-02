@@ -16,6 +16,10 @@ constexpr float kVoiceCare = 3.0f;
 constexpr double kAroundFrom = 120.0;
 constexpr double kAroundFull = 250.0;
 constexpr float kTiny = 1e-12f;
+/** 能量一样时，频率越高的声音波峰越尖：推算最高点时，按频率的这么多次方加权。26 首流行歌上，五样各加 6 dB，推算的和真实的中间差都在 0.6 dB 以内 */
+constexpr double kPeakySlope = 0.4;
+/** 加 kRiseStep dB 是乘多少，这里等于 6 dB；按能量是它的平方 */
+constexpr float kRisen = 1.9952623f;
 /** 四周的乐器占整首歌不到这么多，铺开听不出来 */
 constexpr double kLeastAround = 0.02;
 /** 乐器左右像不到这么多，就是原曲已经够宽：盲听里重新摆不比原曲的左右更受欢迎 */
@@ -51,7 +55,7 @@ constexpr double kLeastSung = 0.05;
 /** 留余量时看到这么多的格子为止，再高的极少 */
 constexpr double kNearlyAll = 0.999;
 /** 换了地方的乐器补过音色，到耳边比按能量推算的再高这么多 dB（26 首流行歌平均） */
-constexpr float kEarMore = 1.0f;
+constexpr float kEarMore = 0.7f;
 constexpr float kNearFrom = 0.75f;
 constexpr float kNearSlope = 1.2f;
 constexpr float kMostNear = 0.5f;
@@ -161,6 +165,8 @@ double SceneMaker::heardIn(const Range& range) const {
 SceneMaker::SceneMaker() {
     for (int band = 0; band < kFineBands; ++band) {
         high_[band] = static_cast<float>(std::clamp((fineCentre(band) - kAroundFrom) / (kAroundFull - kAroundFrom), 0.0, 1.0));
+        peaky_[band] = static_cast<float>(std::pow(fineCentre(band) / 1000.0, kPeakySlope));
+        shelves_[band] = {std::pow(10.0f, shelfAt(fineCentre(band), kRiseStep, 0.0f) / 10.0f), std::pow(10.0f, shelfAt(fineCentre(band), 0.0f, kRiseStep) / 10.0f)};
     }
 }
 
@@ -224,21 +230,42 @@ void SceneMaker::findTops() {
     const Recipe& recipe = scene_.recipe;
     const Balance gain = balanceOf(recipe.lift, recipe.sung);
     const float deep = gain.backing * std::pow(10.0f, recipe.low / 20.0f);
-    std::vector<float> middles;
-    std::vector<float> ears;
-    for (const Top& top : tops_) {
-        const float voice = gain.voice * gain.voice;
-        const float rest = gain.backing * gain.backing;
-        middles.push_back(top.middle * std::sqrt((voice * top.voice + deep * deep * top.bass) / (top.together + kTiny)));
-        ears.push_back(top.side * std::sqrt((voice * top.sung + deep * deep * top.deep + rest * top.rest) / (top.all + kTiny)));
-    }
-    const auto topOf = [](std::vector<float>& values) {
+    const float voice = gain.voice * gain.voice;
+    const float bass = deep * deep;
+    const float rest = gain.backing * gain.backing;
+    // 每一格变成多高，取几乎最高的那个。只加大一样时，最响的地方会换到别处，所以每一样都要从头找
+    std::vector<float> values(tops_.size());
+    const auto topOf = [&](const auto& heightOf) {
+        std::transform(tops_.begin(), tops_.end(), values.begin(), heightOf);
         const auto at = values.begin() + static_cast<ptrdiff_t>(static_cast<double>(values.size() - 1) * kNearlyAll);
         std::nth_element(values.begin(), at, values.end());
         return 20.0f * std::log10(std::max(*at, 1e-4f));
     };
-    scene_.recipe.topMiddle = topOf(middles);
-    scene_.recipe.topEar = topOf(ears) + kEarMore;
+    const auto middleOf = [&](int strength) {
+        const float sung = strength == kVoiceStrength ? voice * kRisen * kRisen : voice;
+        const float low = strength == kBassStrength ? bass * kRisen * kRisen : bass;
+        return topOf([=](const Top& top) {
+            const float shelf = strength == kLowStrength || strength == kHighStrength ? top.middleShelf[strength - kLowStrength] : 1.0f;
+            return top.middle * std::sqrt(shelf * (sung * top.voice + low * top.bass) / (top.together + kTiny));
+        });
+    };
+    const auto earOf = [&](int strength) {
+        const float sung = strength == kVoiceStrength ? voice * kRisen * kRisen : voice;
+        const float low = strength == kBassStrength ? bass * kRisen * kRisen : bass;
+        return topOf([=](const Top& top) {
+            const float shelf = strength == kLowStrength || strength == kHighStrength ? top.earShelf[strength - kLowStrength] : 1.0f;
+            const float others = strength == kDrumsStrength ? top.drummed : strength == kOthersStrength ? top.played : top.rest;
+            return top.side * std::sqrt(shelf * (sung * top.sung + low * top.deep + rest * others) / (top.all + kTiny));
+        });
+    };
+    const float middle = middleOf(kStrengths);
+    const float ear = earOf(kStrengths);
+    scene_.recipe.topMiddle = middle;
+    scene_.recipe.topEar = ear + kEarMore;
+    for (int strength = 0; strength < kStrengths; ++strength) {
+        scene_.recipe.middleRises[strength] = std::clamp(middleOf(strength) - middle, 0.0f, kRiseStep);
+        scene_.recipe.earRises[strength] = std::clamp(earOf(strength) - ear, 0.0f, kRiseStep);
+    }
 }
 
 /** 本来就宽的乐器（双吉他、铺底、混响）先去身后，正中的主奏和混着人声的地方留在前面 */
@@ -286,6 +313,8 @@ void SceneMaker::add(const SpatialSong& song, const std::vector<float>& shares) 
         Top& top = tops_.emplace_back();
         top.middle = stereo.middle;
         top.side = stereo.side;
+        float inMiddle = 0.0f;
+        float atEar = 0.0f;
         for (int band = 0; band < kFineBands; ++band) {
             const auto of = [&](Stem stem) { return shares[row + static_cast<size_t>(stem) * kFineBands + band]; };
             const float others = of(kGuitar) + of(kPiano) + of(kOther);
@@ -294,14 +323,28 @@ void SceneMaker::add(const SpatialSong& song, const std::vector<float>& shares) 
             const float cared = kVoiceCare * of(kVoice) + of(kBass);
             middles[band] = levelOf(cared / (cared + front + around + kTiny));
             arounds[band] = levelOf(around / (front + around + kTiny));
-            const float whole = stereo.ll[band] + stereo.rr[band];
+            const float whole = (stereo.ll[band] + stereo.rr[band]) * peaky_[band];
             const float share = static_cast<float>(middles[band]) / kTop;
-            const float together = std::max(0.0f, whole + 2.0f * stereo.re[band]) / 2.0f;
+            const float together = std::max(0.0f, whole + 2.0f * stereo.re[band] * peaky_[band]) / 2.0f;
             top.all += whole;
             top.together += together;
-            (fineCentre(band) > kLiftFrom ? top.voice : top.bass) += share * share * together * centredAt(fineCentre(band)) * centredAt(fineCentre(band));
+            const float centred = share * share * together * centredAt(fineCentre(band)) * centredAt(fineCentre(band));
+            (fineCentre(band) > kLiftFrom ? top.voice : top.bass) += centred;
             (fineCentre(band) > kLiftFrom ? top.sung : top.deep) += share * share * whole;
-            top.rest += (1.0f - share) * (1.0f - share) * whole;
+            const float aside = static_cast<float>(arounds[band]) / kTop;
+            const float left = (1.0f - share) * (1.0f - share) * whole;
+            const float drummed = (1.0f - aside) * kRisen + aside;
+            const float played = 1.0f - aside + aside * kRisen;
+            top.rest += left;
+            top.drummed += drummed * drummed * left;
+            top.played += played * played * left;
+            const float heard = share * share * whole + left;
+            inMiddle += centred;
+            atEar += heard;
+            for (size_t shelf = 0; shelf < 2; ++shelf) {
+                top.middleShelf[shelf] += shelves_[band][shelf] * centred;
+                top.earShelf[shelf] += shelves_[band][shelf] * heard;
+            }
             const float parts[kPlaces] = {of(kVoice) + of(kBass), front, around};
             for (int place = 0; place < kPlaces; ++place) {
                 count(sums_[place][groupOf(band)], parts[place], stereo, band);
@@ -311,6 +354,10 @@ void SceneMaker::add(const SpatialSong& song, const std::vector<float>& shares) 
             const double power = std::sqrt(static_cast<double>(stereo.ll[band]) + stereo.rr[band]);
             all_ += power;
             around_ += power * (kTop - middles[band]) * arounds[band] / (kTop * kTop);
+        }
+        for (size_t shelf = 0; shelf < 2; ++shelf) {
+            top.middleShelf[shelf] = inMiddle > 0.0f ? top.middleShelf[shelf] / inMiddle : 1.0f;
+            top.earShelf[shelf] = atEar > 0.0f ? top.earShelf[shelf] / atEar : 1.0f;
         }
     }
 }

@@ -37,9 +37,6 @@ constexpr float kMostApart = 9.0f;
 constexpr float kHottest = 1.5f;
 /** 限幅器收完以后多久放开一大半，单位秒 */
 constexpr double kRelease = 0.4;
-/** 低音和高音在这里正好加一半 */
-constexpr double kLowAt = 180.0;
-constexpr double kHighAt = 4500.0;
 
 struct Reflection {
     float milliseconds;
@@ -402,12 +399,14 @@ float SpatialRenderer::roomLeft() const {
     const float lift = taste_.calibrate ? recipe.lift : 0.0f;
     const Balance usual = balanceOf(recipe.lift, recipe.sung);
     const Balance now = balanceOf(std::clamp(taste_.voice + lift, -kMostApart, kMostApart), recipe.sung);
-    const float voice = 20.0f * std::log10(now.voice / usual.voice);
-    const float backing = 20.0f * std::log10(now.backing / usual.backing);
-    const float louder = std::max({voice, backing + std::max({taste_.drums, taste_.bass, taste_.others}), 0.0f}) + std::max({taste_.low, taste_.high / 3.0f, 0.0f});
+    const auto power = [](float decibels) { return std::pow(10.0f, decibels / 10.0f); };
+    const float voice = now.voice * now.voice / (usual.voice * usual.voice);
+    const float backing = now.backing * now.backing / (usual.backing * usual.backing);
+    const Rises more{voice, backing * power(taste_.drums), backing * power(taste_.bass), backing * power(taste_.others), power(taste_.low), power(taste_.high)};
+    const float ear = recipe.topEar + riseOf(recipe.earRises, more);
     // 正中那个声道只有交给系统时才有，自己渲染的一开始就合到了耳朵里
-    const float top = direct_ ? recipe.topEar : std::max(recipe.topMiddle, recipe.topEar);
-    return gainOf(std::min(0.0f, kHottest - top - louder));
+    const float top = direct_ ? ear : std::max(ear, recipe.topMiddle + riseOf(recipe.middleRises, more));
+    return gainOf(std::min(0.0f, kHottest - top));
 }
 
 bool SpatialRenderer::places() const { return map_ != nullptr && (taste_.way == Taste::Way::kPlaced || (taste_.way == Taste::Way::kAuto && !map_->recipe().plain)); }
@@ -523,9 +522,7 @@ void SpatialRenderer::prepareTone() {
         past_[bin] = 1.0f - through;
         near_[bin] = std::max(recipe.near, past_[bin]);
         tone_[bin] = at(middle);
-        const double deep = hz / kLowAt;
-        const double bright = hz / kHighAt;
-        shelf_[bin] = gainOf(deeper * static_cast<float>(1.0 / (1.0 + deep * deep)) + brighter * static_cast<float>(bright * bright / (1.0 + bright * bright)));
+        shelf_[bin] = gainOf(shelfAt(hz, deeper, brighter));
         centred_[bin] = centred(hz);
         drumsFront_[bin] = at(front) * std::sqrt(1.0f - back);
         drumsBack_[bin] = at(front) * std::sqrt(back);

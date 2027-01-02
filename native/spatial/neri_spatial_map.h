@@ -11,7 +11,7 @@
 namespace neri::spatial {
 
 /** 摆法的算法或者存法改了就加一，以前存的不再使用 */
-constexpr uint32_t kAlgorithmRevision = 5;
+constexpr uint32_t kAlgorithmRevision = 6;
 
 /** 声音摆在三处：人声和贝斯在正中，鼓在前面两侧，其余乐器在四周 */
 enum Place : int { kMiddle, kFront, kAround, kPlaces };
@@ -28,6 +28,12 @@ constexpr float kLoudStep = 2.0f;
 constexpr float kLoudFloor = -70.0f;
 /** 四周的乐器最多有几成搬到身后，留一点在前面才有根 */
 constexpr float kMostBehind = 0.91f;
+
+/** 用户能单独加大的六样声音 */
+enum Strength { kVoiceStrength, kDrumsStrength, kBassStrength, kOthersStrength, kLowStrength, kHighStrength, kStrengths };
+/** 每一样单独加 kRiseStep dB，最响的地方涨多少 dB */
+using Rises = std::array<float, kStrengths>;
+constexpr float kRiseStep = 6.0f;
 
 /** 一首歌自己的摆法，分析时按这首歌的内容定 */
 struct Recipe {
@@ -52,6 +58,9 @@ struct Recipe {
      */
     float topMiddle = kQuiet;
     float topEar = kQuiet;
+    /** 用户把某一样加大以后，这两处再涨多少。鼓声小的歌加鼓，最响的地方几乎不涨，用不着把别的都压下去 */
+    Rises middleRises{};
+    Rises earRises{};
     /** 其余两处有多少照原曲直接送两只耳朵，0 到 1。本来就宽的歌全都换位置，反而没有原曲开阔 */
     float near = 0.0f;
     /** 自动时左右原样铺开：乐器本来就宽，拆开再摆没有好处，或者几乎没有乐器可摆 */
@@ -67,10 +76,14 @@ struct Balance {
     float voice, backing;
 };
 Balance balanceOf(float more, float sung);
+/** 六样各乘多少（按能量）时，最响的地方涨多少 dB；减小的不算，不会为了它把整首抬高 */
+float riseOf(const Rises& rises, const Rises& powers);
 /** 自动抬人声时，这个频率少抬多少 dB：2.5 kHz 以上最容易刺耳，只抬一半 */
 float calmAt(double hz, float lift);
 /** 只抬人声，这以下多半是贝斯 */
 constexpr double kLiftFrom = 150.0;
+/** 低音、高音各加这么多 dB 时，这个频率实际加多少 dB */
+float shelfAt(double hz, float low, float high);
 /** 正中的声音在这个频率有多少进中置，剩下的放在前面两侧：低音听不出方向，不用挤到一个音箱里 */
 float centredAt(double hz);
 

@@ -61,12 +61,18 @@ private:
     std::array<Groups, kPlaces> sums_{};
     /** 每个频带放到四周的那一份，低音不放 */
     std::array<float, kFineBands> high_{};
+    /** 低音、高音各加 kRiseStep dB 时，每个频带的能量变成几倍 */
+    std::array<std::array<float, 2>, kFineBands> shelves_{};
+    std::array<float, kFineBands> peaky_{};
     /** 一格里的能量和波形有多高，用来算拆开摆会顶到多高 */
     struct Top {
         /** 进中置的人声和低音，照左右合成一个声道算；整格全部合起来是 together */
         float voice = 0.0f, bass = 0.0f, together = 0.0f;
         /** 到耳边的人声、低音和其余声音；整格全部是 all */
         float sung = 0.0f, deep = 0.0f, rest = 0.0f, all = 0.0f;
+        /** 其余声音里只加大鼓、只加大乐器时的能量；正中和耳边的声音加低音、加高音时变成原来的几倍 */
+        float drummed = 0.0f, played = 0.0f;
+        std::array<float, 2> middleShelf{}, earShelf{};
         float middle = 0.0f, side = 0.0f;
     };
     /** 整首收完以后，算拆开摆会顶到多高 */
