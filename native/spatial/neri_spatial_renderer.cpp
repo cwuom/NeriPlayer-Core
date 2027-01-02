@@ -28,6 +28,14 @@ constexpr double kOpenPerOctave = 1.5;
 constexpr double kOpenAt = 300.0;
 constexpr double kOpenFrom = 250.0;
 constexpr double kOpenFull = 500.0;
+/**
+ * 自己调得更开阔或者更收拢时，乐器左右不同的部分和相同的部分，到头时各差这么多 dB。按歌算出来的散开只管挤在正中的，
+ * 本来就宽的歌算出来是零，乘多少都没有用
+ */
+constexpr float kMostWider = 3.5f;
+constexpr float kMostNarrower = 6.0f;
+/** 自己要更多声音在身后时，就算按歌算出来一点都不放，到头时也放这么多 */
+constexpr float kMoreBehind = 0.5f;
 /** 再大的话，认错的地方就听得出来了 */
 constexpr float kMostStrength = 6.0f;
 /** 自动平衡再加上自己调的，人声和伴奏之间一共最多差出这么多 dB */
@@ -88,6 +96,24 @@ float middlePower(const Ear& ear, float same, float centred) {
     const float shared = centred * centred * ear.centre + left * left * (ear.front + ear.frontPair) + 2.0f * kRoot2 * centred * left * ear.centreFrontRe;
     return ((1.0f + same) * shared + (1.0f - same) * (ear.front - ear.frontPair)) / 2.0f;
 }
+
+/** 左右不同的部分和相同的部分各乘多少。一共还是原来那么多能量，same 是左右原来有多像 */
+struct Widened {
+    float middle, sides;
+    /** 乘过以后左右有多像 */
+    float same;
+};
+Widened widened(float open, double hz, float same) {
+    const float wanted = open - 1.0f;
+    const float apart = wanted * (wanted > 0.0f ? kMostWider : kMostNarrower) * risingBetween(hz, kOpenFrom, kOpenFull);
+    const float middles = (1.0f + same) / 2.0f * gainOf(-2.0f * apart);
+    const float sides = (1.0f - same) / 2.0f * gainOf(2.0f * apart);
+    const float whole = std::sqrt(std::max(middles + sides, 1e-6f));
+    return {gainOf(-apart) / whole, gainOf(apart) / whole, (middles - sides) / (whole * whole)};
+}
+
+/** 有几成放到身后。1 按歌算，再往上就算歌里一点都没有，也放过去一些 */
+float behindOf(float song, float wanted) { return std::min(kMostBehind, song * wanted + std::max(0.0f, wanted - 1.0f) * kMoreBehind); }
 
 float between(float value, float least, float most, float otherwise) { return std::isfinite(value) ? std::clamp(value, least, most) : otherwise; }
 
@@ -421,6 +447,8 @@ void SpatialRenderer::prepareTone() {
     std::array<float, kGroups> flat{};
     std::array<float, kGroups> most{};
     std::array<Around, kGroups> around{};
+    std::array<float, kGroups> own{};
+    std::array<float, kGroups> cross{};
     for (int group = 0; group < kGroups; ++group) {
         const auto sound = [&](Place place) { return map_ != nullptr ? map_->sounds()[place][group] : PlaceSound{}; };
         // 三处加起来就是原曲的左右关系
@@ -445,18 +473,22 @@ void SpatialRenderer::prepareTone() {
             const double hz = fineCentre(band);
             const float wall = wallAt(hz);
             const float back = drumsBack(hz);
-            const float others = sound(kAround).same;
+            const Widened others = widened(taste_.open, hz, sound(kAround).same);
             const float open = openPower(hz, depth[1]);
             ++members;
             wholes += pairPower(ear, alike, 1.0f, 0.0f, 1.0f);
             middles += middlePower(ear, sound(kMiddle).same, centred(hz));
             fronts += pairPower(ear, sound(kFront).same, std::sqrt(1.0f - back), std::sqrt(back), openPower(hz, depth[0]));
-            sum.front += pairPower(ear, others, 1.0f, 0.0f, open);
-            sum.back += pairPower(ear, others, 0.0f, 1.0f, open);
-            sum.cross += 2.0f * (open * ear.sameRe + others * ear.acrossRe);
+            sum.front += pairPower(ear, others.same, 1.0f, 0.0f, open);
+            sum.back += pairPower(ear, others.same, 0.0f, 1.0f, open);
+            sum.cross += 2.0f * (open * ear.sameRe + others.same * ear.acrossRe);
+            own[group] += (others.middle + others.sides) / 2.0f;
+            cross[group] += (others.middle - others.sides) / 2.0f;
             sum.room += wall * wall * sent_.others * sent_.others;
         }
         const auto count = static_cast<float>(members);
+        own[group] /= count;
+        cross[group] /= count;
         const float sure = known(groupCentre(group));
         most[group] = measured_ ? gainOf(kToneLimit + (kMeasuredLift - kToneLimit) * sure) : limit;
         const auto backTo = [&](float power) { return std::clamp(std::sqrt(count / std::max(power, 1e-6f)), 1.0f / limit, most[group]); };
@@ -494,7 +526,7 @@ void SpatialRenderer::prepareTone() {
         most_[band] = at(most);
     }
     const auto bins = static_cast<size_t>(size_ / 2 + 1);
-    for (std::vector<float>* each : {&wall_, &plain_, &past_, &clear_, &shelf_, &tone_, &centred_, &drumsFront_, &drumsBack_, &lean_[0][0], &lean_[0][1], &lean_[1][0], &lean_[1][1]}) {
+    for (std::vector<float>* each : {&wall_, &plain_, &past_, &clear_, &shelf_, &tone_, &centred_, &drumsFront_, &drumsBack_, &lean_[0][0], &lean_[0][1], &lean_[1][0], &lean_[1][1], &wide_[0], &wide_[1]}) {
         each->resize(bins);
     }
     for (size_t bin = 0; bin < bins; ++bin) {
@@ -508,6 +540,8 @@ void SpatialRenderer::prepareTone() {
         tone_[bin] = at(middle);
         shelf_[bin] = gainOf(shelfAt(hz, deeper, brighter));
         centred_[bin] = centred(hz);
+        wide_[0][bin] = at(own);
+        wide_[1][bin] = at(cross);
         drumsFront_[bin] = at(front) * std::sqrt(1.0f - back);
         drumsBack_[bin] = at(front) * std::sqrt(back);
         for (size_t place = 0; place < lean_.size(); ++place) {
@@ -637,7 +671,7 @@ void SpatialRenderer::shapePlaces(double at) {
     for (int band = 0; band < kFineBands; ++band) {
         const float middle = now([&](int cell) { return map_->middle(cell, band); });
         const float around = now([&](int cell) { return map_->around(cell, band); });
-        const float behind = std::min(kMostBehind, taste_.behind * now([&](int cell) { return map_->behind(cell, band); }));
+        const float behind = behindOf(now([&](int cell) { return map_->behind(cell, band); }), taste_.behind);
         const Around& ear = around_[band];
         const float power = (1.0f - behind) * ear.front + behind * ear.back + std::sqrt(behind * (1.0f - behind)) * ear.cross + ear.room;
         const float tone = others * flat_[band] * std::clamp(1.0f / std::sqrt(std::max(power, 1e-6f)), 1.0f / limit, most_[band]);
@@ -736,15 +770,19 @@ void SpatialRenderer::spread() {
         const float level = level_ * balance_[side];
         for (size_t bin = 0; bin < bins; ++bin) {
             const float other = centre[bin] * centred_[bin] / 2.0f;
-            const float own = centre[bin] - other + asIs * plain_[bin] + front[bin] * drumsFront_[bin] * drums[bin] + nearby[bin] * others[bin];
-            outRe_[bin] = own * xr[bin] - other * yr[bin];
-            outIm_[bin] = own * xi[bin] - other * yi[bin];
+            const float around = nearby[bin] * others[bin];
+            const float own = centre[bin] - other + asIs * plain_[bin] + front[bin] * drumsFront_[bin] * drums[bin] + around * wide_[0][bin];
+            const float across = around * wide_[1][bin] - other;
+            outRe_[bin] = own * xr[bin] + across * yr[bin];
+            outIm_[bin] = own * xi[bin] + across * yi[bin];
         }
         transform(mixed_[side], ready_, level);
         for (size_t bin = 0; bin < bins; ++bin) {
-            const float own = front[bin] * drumsBack_[bin] * drums[bin] + behind[bin] * others[bin];
-            outRe_[bin] = own * xr[bin];
-            outIm_[bin] = own * xi[bin];
+            const float around = behind[bin] * others[bin];
+            const float own = front[bin] * drumsBack_[bin] * drums[bin] + around * wide_[0][bin];
+            const float across = around * wide_[1][bin];
+            outRe_[bin] = own * xr[bin] + across * yr[bin];
+            outIm_[bin] = own * xi[bin] + across * yi[bin];
         }
         transform(mixed_[side + 4], ready_, level);
     }
@@ -774,9 +812,11 @@ void SpatialRenderer::spreadToEars() {
             const float* othersPart = ahead ? nearby : behind;
             for (size_t bin = 0; bin < bins; ++bin) {
                 const float whole = ahead ? asIs * plain_[bin] : 0.0f;
-                const float own = whole + front[bin] * drumsPart[bin] * drums[bin] + othersPart[bin] * others[bin];
-                outRe_[bin] = own * re_[side][bin];
-                outIm_[bin] = own * im_[side][bin];
+                const float around = othersPart[bin] * others[bin];
+                const float own = whole + front[bin] * drumsPart[bin] * drums[bin] + around * wide_[0][bin];
+                const float across = around * wide_[1][bin];
+                outRe_[bin] = own * re_[side][bin] + across * re_[1 - side][bin];
+                outIm_[bin] = own * im_[side][bin] + across * im_[1 - side][bin];
             }
             for (size_t which = 0; which < 2; ++which) {
                 const HeadSpectrum& head = head_[speaker][which];

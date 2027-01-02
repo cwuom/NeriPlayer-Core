@@ -4,6 +4,7 @@
 #include "spatial/neri_spatial_renderer.h"
 #include "spatial/neri_spatial_sample.h"
 #include "spatial/neri_spatial_takes.h"
+#include "spatial/neri_spatial_trial.h"
 
 #include <algorithm>
 #include <array>
@@ -1339,6 +1340,71 @@ bool testNarrowInstrumentsAreSpread() {
     return true;
 }
 
+/** 两段一样长的声音差多少 dB，0 是和第一段一样响 */
+double differenceOf(const std::vector<float>& a, const std::vector<float>& b) {
+    double apart = 0.0;
+    double whole = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        apart += std::pow(static_cast<double>(a[i]) - b[i], 2.0);
+        whole += std::pow(static_cast<double>(a[i]), 2.0);
+    }
+    return 10.0 * std::log10(apart / whole);
+}
+
+/** 开阔和往身后放多少，在本来就宽、按歌算出来一点都不放身后的歌里也要听得出来；人声和总响度不变 */
+bool testSlidersWorkInWideSongs() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    const Stereo wide = wideBacking(frames, rate);
+    const auto song = listen(wide, rate);
+    Scene scene = sceneOf(*song, evenShares(*song, kOnlyOther));
+    scene.recipe = Recipe{};
+    for (auto& cell : scene.behind) {
+        cell.fill(0);
+    }
+    const auto heard = [&](const Stereo& in, const std::shared_ptr<const SpatialMap>& map, Room room, const auto& change) {
+        SpatialRenderer renderer(map, rate, 1024, room);
+        Taste taste;
+        taste.room = 0.0f;
+        change(taste);
+        renderer.season(taste);
+        return renderAll(renderer, in);
+    };
+    struct Width {
+        double sides, whole;
+    };
+    const auto widthAt = [&](Room room, float open) {
+        const auto out = heard(wide, decode(scene), room, [&](Taste& taste) { taste.open = open; });
+        const size_t width = room == Room::kOwn ? 2 : 6;
+        Width found{};
+        for (size_t i = width * 4096; i < out.size(); i += width) {
+            found.sides += std::pow(out[i] - out[i + 1], 2.0);
+            found.whole += std::pow(out[i], 2.0) + std::pow(out[i + 1], 2.0);
+        }
+        return found;
+    };
+    for (const Room room : {Room::kOwn, Room::kFromSystem}) {
+        const auto narrow = widthAt(room, 0.0f);
+        const auto usual = widthAt(room, 1.0f);
+        const auto wider = widthAt(room, 2.0f);
+        CHECK(wider.sides / wider.whole > 1.15 * usual.sides / usual.whole);
+        CHECK(narrow.sides / narrow.whole < 0.75 * usual.sides / usual.whole);
+        // 换成耳边听到的才一样响，音箱那边会差一点
+        const double most = room == Room::kOwn ? 0.5 : 1.5;
+        for (const auto& each : {narrow, wider}) {
+            CHECK(std::fabs(10.0 * std::log10(each.whole / usual.whole)) < most);
+        }
+    }
+    const auto behindAt = [&](float behind) { return behindIn(heard(wide, decode(scene), Room::kFromSystem, [&](Taste& taste) { taste.behind = behind; }), rate, 1.0, 5.0); };
+    CHECK(behindAt(1.0f) == 0.0);
+    CHECK(behindAt(1.5f) > 0.1 && behindAt(2.0f) > 1.5 * behindAt(1.5f));
+    const Stereo voice = middleVoice(frames, rate);
+    const auto sung = mapOf(voice, kOnlyVoice);
+    const auto same = [&](float open) { return heard(voice, sung, Room::kOwn, [&](Taste& taste) { taste.open = taste.behind = open; }); };
+    CHECK(differenceOf(same(1.0f), same(2.0f)) < -60.0);
+    return true;
+}
+
 /** 个人设置各管各的，改了马上生效，乱填也不会出怪声 */
 bool testEveryoneCanSeasonToTaste() {
     const double rate = 44100.0;
@@ -2457,7 +2523,7 @@ bool testTastedExcerptsDifferOnlyInTaste() {
     Taste changed;
     changed.low = 4.0f;
     changed.room = 1.8f;
-    const auto both = makeTasted(map, sound.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed, Taste{}});
+    const auto both = makeTasted(map, sound.data(), frames, 48000, 0.0, 1.0, {{}, {changed}, {}}, {});
     CHECK(both.has_value() && both->size() == 3);
     for (const auto& one : *both) {
         CHECK(one.size() == static_cast<size_t>(48000 * 4) * 2);
@@ -2476,17 +2542,122 @@ bool testTastedExcerptsDifferOnlyInTaste() {
     for (size_t i = 0; i < peaky.size(); ++i) {
         peaky[i] *= i / 2 % 48000 < 240 ? 1.0f : 0.02f;
     }
-    const auto softer = makeTasted(map, peaky.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed});
+    const auto softer = makeTasted(map, peaky.data(), frames, 48000, 0.0, 1.0, {{}, {changed}}, {});
     CHECK(softer.has_value());
     CHECK(std::fabs(*integratedLoudness((*softer)[0], kTakeRate) - *integratedLoudness((*softer)[1], kTakeRate)) < 0.05);
     CHECK(*integratedLoudness((*softer)[0], kTakeRate) < kListeningLoudness);
     for (const auto& one : *softer) {
         CHECK(std::all_of(one.begin(), one.end(), [](float value) { return std::fabs(value) < 0.9f; }));
     }
-    CHECK(!makeTasted(nullptr, sound.data(), frames, 48000, 0.0, 0.0, {Taste{}}));
-    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, 9.0, {Taste{}}));
-    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, -1.0, {Taste{}}));
-    CHECK(!makeTasted(map, std::vector<float>(sound.size()).data(), frames, 48000, 0.0, 0.0, {Taste{}}));
+    CHECK(!makeTasted(nullptr, sound.data(), frames, 48000, 0.0, 0.0, {{}}, {}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, 9.0, {{}}, {}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, -1.0, {{}}, {}));
+    CHECK(!makeTasted(map, std::vector<float>(sound.size()).data(), frames, 48000, 0.0, 0.0, {{}}, {}));
+    return true;
+}
+
+/** 交给系统渲染时是六个声道，也一样响、对得上；全挤在正中的只剩中置 */
+bool testTastedExcerptsCanBeLeftToTheSystem() {
+    const Stereo in = add(middleVoice(48000 * 4, 48000.0), wideBacking(48000 * 4, 48000.0));
+    const auto sound = interleaved(in);
+    Taste changed;
+    changed.low = 4.0f;
+    const auto takes = makeTasted(mapOf(in, kHalfVoice), sound.data(), static_cast<int>(in[0].size()), 48000, 0.0, 1.0, {{}, {changed}, {{}, true}}, {Room::kFromSystem});
+    CHECK(takes.has_value() && takes->size() == 3);
+    constexpr auto kWidth = static_cast<size_t>(SpatialRenderer::kChannels);
+    for (const auto& one : *takes) {
+        CHECK(one.size() == static_cast<size_t>(48000 * 3) * kWidth);
+        CHECK(std::fabs(*integratedLoudness(one, kTakeRate, SpatialRenderer::kChannels) - kListeningLoudness) < 0.05);
+    }
+    CHECK(differenceOf((*takes)[0], (*takes)[1]) > -25.0);
+    const auto& middle = (*takes)[2];
+    for (size_t at = 0; at < middle.size(); at += kWidth) {
+        CHECK(middle[at] == 0.0f && middle[at + 1] == 0.0f && middle[at + 4] == 0.0f && middle[at + 5] == 0.0f);
+    }
+    CHECK(std::any_of(middle.begin(), middle.end(), [](float value) { return std::fabs(value) > 0.05f; }));
+    const auto sample = sampleOf(Sample::kSpread, {}, {Room::kFromSystem});
+    CHECK(sample.size() == static_cast<size_t>(kSampleFrames) * kWidth);
+    return true;
+}
+
+/** 听起来差多少：响了几 dB 就是几，次序、相位都不影响，低音再响也不会盖过别的 */
+bool testDifferenceIsWhatEarsHear() {
+    const auto tones = [](double low, double high, double phase) {
+        std::vector<float> out;
+        for (int i = 0; i < 96000; ++i) {
+            const double t = 2.0 * kPi * i / 48000.0;
+            const auto value = static_cast<float>(0.2 * low * std::sin(80.0 * t) + 0.02 * high * std::sin(3000.0 * t + phase));
+            out.insert(out.end(), {value, value});
+        }
+        return out;
+    };
+    const auto same = tones(1.0, 1.0, 0.0);
+    CHECK(heardApart(same, same, 48000) == 0.0);
+    CHECK(heardApart(same, tones(1.0, 1.0, 1.5), 48000) < 0.3);
+    const auto louder = tones(1.413, 1.413, 0.0);
+    CHECK(std::fabs(heardApart(same, louder, 48000) - 3.0) < 0.2);
+    CHECK(std::fabs(heardApart(louder, same, 48000) - 3.0) < 0.2);
+    // 高音只有低音的十分之一，单独变了也看得出来
+    const double high = heardApart(same, tones(1.0, 1.413, 0.0), 48000);
+    CHECK(high > 0.4 && high < 2.0);
+    CHECK(heardApart({}, {}, 48000) == 0.0);
+    CHECK(heardApart(std::vector<float>(96000), same, 48000) == 0.0);
+    return true;
+}
+
+/** 一道题：听得出差别才给两种声音，一样长，首尾淡到没有；交给系统的是六个声道 */
+bool testATrialIsOnlyGivenWhenItCanBeHeard() {
+    const Stereo in = add(middleVoice(48000 * 5, 48000.0), wideBacking(48000 * 5, 48000.0));
+    const auto sound = interleaved(in);
+    const int frames = static_cast<int>(in[0].size());
+    const auto map = mapOf(in, kHalfVoice);
+    Taste brighter;
+    brighter.high = 6.0f;
+    Taste hardly;
+    hardly.high = 0.2f;
+    const auto make = [&](const Taste& other, const Listener& who) { return makeTrial(map, sound.data(), frames, 48000, 0.0, 1.0, {Heard{}, Heard{other}}, who, 0.5); };
+    const auto clear = make(brighter, {});
+    CHECK(clear.has_value() && clear->apart > 0.5);
+    for (const auto& each : clear->sounds) {
+        CHECK(each.size() == static_cast<size_t>(48000 * 4) * 2);
+        CHECK(std::abs(each[0]) < 40 && std::abs(each[each.size() - 1]) < 40);
+        CHECK(std::any_of(each.begin(), each.end(), [](int16_t value) { return std::abs(value) > 3000; }));
+    }
+    CHECK(clear->sounds[0] != clear->sounds[1]);
+    const auto system = make(brighter, {Room::kFromSystem});
+    CHECK(system.has_value() && system->apart == clear->apart);
+    CHECK(system->sounds[1].size() == static_cast<size_t>(48000 * 4) * 6);
+    const auto same = make(hardly, {});
+    CHECK(same.has_value() && same->apart < 0.5 && same->sounds[0].empty() && same->sounds[1].empty());
+    CHECK(!makeTrial(nullptr, sound.data(), frames, 48000, 0.0, 1.0, {Heard{}, Heard{brighter}}, {}, 0.5));
+    const Trial beat = makeTrial(Sample::kBeat, {Heard{}, Heard{brighter}}, {}, 0.1);
+    CHECK(beat.sounds[0].size() == static_cast<size_t>(kSampleFrames) * 2 && beat.sounds[1].size() == beat.sounds[0].size());
+    CHECK(makeTrial(Sample::kBeat, {Heard{}, Heard{}}, {}, 0.1).sounds[0].empty());
+    return true;
+}
+
+/** 挑的是有人唱、有伴奏、又响的那一段；太短的歌从头开始 */
+bool testTheLiveliestPartIsChosen() {
+    constexpr double kRate = 44100.0;
+    const auto piece = static_cast<size_t>(kRate * 10);
+    Stereo in = silence(piece * 4);
+    const Stereo voice = middleVoice(piece * 4, kRate);
+    const Stereo backing = wideBacking(piece * 4, kRate);
+    for (size_t i = 0; i < in[0].size(); ++i) {
+        const size_t part = i / piece;
+        for (size_t side = 0; side < 2; ++side) {
+            // 依次是轻的伴奏、只有人声、两样都有、轻的伴奏
+            in[side][i] = (part == 1 || part == 2 ? voice[side][i] : 0.0f) + backing[side][i] * (part == 2 ? 1.0f : part == 1 ? 0.0f : 0.2f);
+        }
+    }
+    const auto song = listen(in, kRate);
+    auto shares = evenShares(*song, kHalfVoice);
+    const Scene scene = sceneOf(*song, shares);
+    const auto map = decode(scene);
+    const double from = liveliestPart(*map, 8.0);
+    CHECK(from > 15.0 && from < 24.0);
+    CHECK(liveliestPart(*map, 100.0) == 0.0);
+    CHECK(liveliestPart(*map, 0.0) == 0.0);
     return true;
 }
 
@@ -2567,17 +2738,6 @@ bool testOwnRenderingIsAsLoudAsTheSong() {
     return true;
 }
 
-/** 两段一样长的声音差多少 dB，0 是和第一段一样响 */
-double differenceOf(const std::vector<float>& a, const std::vector<float>& b) {
-    double apart = 0.0;
-    double whole = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        apart += std::pow(static_cast<double>(a[i]) - b[i], 2.0);
-        whole += std::pow(static_cast<double>(a[i]), 2.0);
-    }
-    return 10.0 * std::log10(apart / whole);
-}
-
 /** 怎么设置都一样响、不破音，循环起来接得上 */
 bool testSamplesAreEvenAndSeamless() {
     Taste strong;
@@ -2588,7 +2748,7 @@ bool testSamplesAreEvenAndSeamless() {
     for (int which = 0; which < kSamples; ++which) {
         for (const Taste& taste : {Taste{}, strong}) {
             for (const bool squeezed : {false, true}) {
-                const auto sound = sampleOf(static_cast<Sample>(which), taste, squeezed);
+                const auto sound = sampleOf(static_cast<Sample>(which), {taste, squeezed}, {});
                 CHECK(sound.size() == static_cast<size_t>(kSampleFrames) * 2);
                 CHECK(std::fabs(*integratedLoudness(sound, kSampleRate) + 20.0) < 0.1);
                 float peak = 0.0f;
@@ -2603,7 +2763,7 @@ bool testSamplesAreEvenAndSeamless() {
             }
         }
     }
-    CHECK(sampleOf(Sample::kTurning, strong, false) == sampleOf(Sample::kTurning, strong, false));
+    CHECK(sampleOf(Sample::kTurning, {strong}, {}) == sampleOf(Sample::kTurning, {strong}, {}));
     return true;
 }
 
@@ -2631,7 +2791,7 @@ bool testEachSampleShowsItsTopic() {
         Taste more;
         less.*topic.part = topic.less;
         more.*topic.part = topic.more;
-        CHECK(differenceOf(sampleOf(topic.which, less, false), sampleOf(topic.which, more, false)) > topic.least);
+        CHECK(differenceOf(sampleOf(topic.which, {less}, {}), sampleOf(topic.which, {more}, {})) > topic.least);
     }
     return true;
 }
@@ -2641,7 +2801,7 @@ bool testSamplesAreAlwaysPlaced() {
     Taste plain;
     plain.way = Taste::Way::kPlain;
     plain.calibrate = false;
-    CHECK(sampleOf(Sample::kSpread, plain, false) == sampleOf(Sample::kSpread, Taste{}, false));
+    CHECK(sampleOf(Sample::kSpread, {plain}, {}) == sampleOf(Sample::kSpread, {}, {}));
     return true;
 }
 
@@ -2932,6 +3092,7 @@ int main(int argc, char** argv) {
         {"less goes behind while someone sings", testLessGoesBehindWhileSomeoneSings},
         {"centred leads stay in front", testCentredLeadsStayInFront},
         {"narrow instruments are spread", testNarrowInstrumentsAreSpread},
+        {"sliders work in wide songs", testSlidersWorkInWideSongs},
         {"everyone can season to taste", testEveryoneCanSeasonToTaste},
         {"each sound has its own strength", testEachSoundHasItsOwnStrength},
         {"plain spread keeps the recording", testPlainSpreadKeepsTheRecording},
@@ -2965,6 +3126,10 @@ int main(int argc, char** argv) {
         {"takes differ only in place and room", testTakesDifferOnlyInPlaceAndRoom},
         {"quiet takes are equally loud", testQuietTakesAreEquallyLoud},
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
+        {"tasted excerpts can be left to the system", testTastedExcerptsCanBeLeftToTheSystem},
+        {"difference is what ears hear", testDifferenceIsWhatEarsHear},
+        {"a trial is only given when it can be heard", testATrialIsOnlyGivenWhenItCanBeHeard},
+        {"the liveliest part is chosen", testTheLiveliestPartIsChosen},
         {"loudness follows the standard", testLoudnessFollowsTheStandard},
         {"takes are written as wav", testTakesAreWrittenAsWav},
         {"samples are even and seamless", testSamplesAreEvenAndSeamless},
