@@ -290,12 +290,12 @@
       if (!(inset >= MIN_INSET && inset <= MAX_INSET)) throw new RangeError(`the inset of a page is between ${MIN_INSET} and ${MAX_INSET}: ${value}`)
       return inset
     }
-    const registerPage = ({ id, title, icon, description, inset, load, refreshOnShow }) => {
+    const registerPage = ({ id, title, icon, description, inset, hidden, load, refreshOnShow }) => {
       requireText(id, 'page id')
       pages.set(id, {
         spec: {
           id, title: requireText(title, 'page title'), icon: icon == null ? null : iconOf(icon), description: String(description ?? ''),
-          inset: inset == null ? null : insetOf(inset),
+          inset: inset == null ? null : insetOf(inset), hidden: hidden === true,
         },
         load: requireFunction(load, 'load'),
         refreshOnShow: refreshOnShow === true,

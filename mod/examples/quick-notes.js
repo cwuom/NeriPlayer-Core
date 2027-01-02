@@ -50,9 +50,11 @@ const watch = (page) => {
 neri.ui.page({
   id: 'note',
   title: '写过的一句话',
+  // 离开了歌曲或歌单就没有内容，不用列在模组详情里
+  hidden: true,
   load: async (params, page) => {
     watch(page)
-    // 应用把说的是哪一个放在参数里，名字就是它的种类。从模组详情里打开时没有
+    // 应用把说的是哪一个放在参数里，名字就是它的种类
     const kind = KINDS.find((name) => params[name])
     if (!kind) return []
     const about = params[kind]
