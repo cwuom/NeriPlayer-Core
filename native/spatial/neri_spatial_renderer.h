@@ -94,6 +94,9 @@ struct Taste {
     float balance = 0.0f;
     /** 自己渲染时的房间感：1 按歌算，0 没有，2 最多。交给系统时用不上，系统有它自己的 */
     float room = 1.0f;
+    /** 自己渲染时的头有多大，越大两侧的声音越靠外：1 是普通大小，差不出 kHeadApart。也是交给系统时用不上 */
+    float head = 1.0f;
+    static constexpr float kHeadApart = 0.15f;
 
     bool operator==(const Taste& other) const;
     /** 超出范围或者不是数的换成能用的 */
@@ -247,6 +250,8 @@ private:
     /** 每个频带最多抬高多少倍 */
     std::array<float, kFineBands> most_{};
     std::optional<MeasuredEars> measured_;
+    /** 自己渲染时用的，跟着头的大小变 */
+    std::array<Ear, kFineBands> ownEars_{};
     /** 没有摆法可用时放在前面两侧，补这么多 */
     std::vector<float> plain_;
     /** 自己渲染时这么多不经过头部：低音听不出方向 */

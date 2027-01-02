@@ -591,6 +591,148 @@ bool testEveryPlaceIsAsLoudAsBefore() {
     return true;
 }
 
+/** 右耳比左耳晚多少毫秒：只看 800 赫兹以下，错开多少时两边最像 */
+double laterOnTheRight(const std::vector<float>& ears, double rate, size_t from) {
+    std::array<std::vector<float>, 2> low;
+    for (size_t ear = 0; ear < 2; ++ear) {
+        std::array<double, 3> held{};
+        const double keep = std::exp(-2.0 * kPi * 800.0 / rate);
+        for (size_t i = from * 2 + ear; i < ears.size(); i += 2) {
+            double value = ears[i];
+            for (double& stage : held) {
+                value = stage += (1.0 - keep) * (value - stage);
+            }
+            low[ear].push_back(static_cast<float>(value));
+        }
+    }
+    const int most = static_cast<int>(rate * 0.0015);
+    std::vector<double> alike;
+    for (int shift = -most; shift <= most; ++shift) {
+        double sum = 0.0;
+        for (size_t i = static_cast<size_t>(most); i + static_cast<size_t>(most) < low[0].size(); ++i) {
+            sum += low[0][i] * low[1][static_cast<size_t>(static_cast<int>(i) + shift)];
+        }
+        alike.push_back(sum);
+    }
+    const auto best = static_cast<size_t>(std::max_element(alike.begin() + 1, alike.end() - 1) - alike.begin());
+    const double bend = (alike[best - 1] - alike[best + 1]) / (2.0 * (alike[best - 1] - 2.0 * alike[best] + alike[best + 1]));
+    return (static_cast<double>(best) + bend - most) / rate * 1000.0;
+}
+
+/** 头越大，旁边的乐器到两只耳朵差得越久；人声不动，也不会因此变响变轻 */
+bool testHeadSizeMovesOnlyTheSides() {
+    const double rate = 48000.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const auto play = [&](const Stereo& in, const Mix& mix, float head) {
+        const auto song = listen(in, rate);
+        SpatialRenderer renderer(decode(onlyPlaces(sceneOf(*song, evenShares(*song, mix)))), rate, 1024);
+        Taste taste;
+        taste.room = 0.0f;
+        taste.head = head;
+        renderer.season(taste);
+        return renderAll(renderer, in);
+    };
+    Stereo left = wideBacking(frames, rate);
+    left[1].assign(frames, 0.0f);
+    std::array<double, 3> late{};
+    std::array<double, 3> loud{};
+    const std::array<float, 3> sizes{0.85f, 1.0f, 1.15f};
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto out = play(left, kOnlyOther, sizes[i]);
+        late[i] = laterOnTheRight(out, rate, static_cast<size_t>(rate));
+        loud[i] = *integratedLoudness(out, 48000);
+    }
+    CHECK(late[1] > 0.3 && late[1] < 0.65);
+    CHECK(std::fabs(late[0] / late[1] - 0.85) < 0.03 && std::fabs(late[2] / late[1] - 1.15) < 0.03);
+    CHECK(std::fabs(loud[0] - loud[1]) < 0.1 && std::fabs(loud[2] - loud[1]) < 0.1);
+
+    const Stereo voice = middleVoice(frames, rate);
+    const auto usual = play(voice, kOnlyVoice, 1.0f);
+    const auto wide = play(voice, kOnlyVoice, 1.15f);
+    for (size_t i = 0; i < usual.size(); ++i) {
+        CHECK(std::fabs(usual[i] - wide[i]) < 1e-5f);
+    }
+    Taste wild;
+    wild.head = 3.0f;
+    CHECK(wild.sane().head == 1.15f);
+    wild.head = NAN;
+    CHECK(wild.sane().head == 1.0f);
+    return true;
+}
+
+/** 放到一半改头的大小：从下一段起就和一开始就这么大的一样，中间没有爆音 */
+bool testHeadSizeCanChangeWhilePlaying() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const Stereo in = wideBacking(frames, rate);
+    const auto song = listen(in, rate);
+    const auto map = decode(onlyPlaces(sceneOf(*song, evenShares(*song, kOnlyOther))));
+    Taste wide;
+    wide.head = 1.15f;
+    SpatialRenderer first(map, rate, 1024);
+    first.season(wide);
+    const auto always = renderAll(first, in);
+    SpatialRenderer second(map, rate, 1024);
+    std::vector<float> out;
+    const auto half = static_cast<int>(frames / 2);
+    std::vector<float> part(2048);
+    const auto collect = [&] {
+        for (int got = second.pull(part.data(), 1024); got > 0; got = second.pull(part.data(), 1024)) {
+            out.insert(out.end(), part.begin(), part.begin() + got * 2);
+        }
+    };
+    bool changed = false;
+    for (int at = 0; at < static_cast<int>(frames);) {
+        if (at >= half && !changed) {
+            second.season(wide);
+            changed = true;
+        }
+        at += second.push(&in[0][static_cast<size_t>(at)], &in[1][static_cast<size_t>(at)], std::min(1024, static_cast<int>(frames) - at));
+        collect();
+    }
+    second.finish();
+    collect();
+    CHECK(out.size() == always.size());
+    float jump = 0.0f;
+    float usual = 0.0f;
+    for (size_t i = 2; i < out.size(); ++i) {
+        jump = std::max(jump, std::fabs(out[i] - out[i - 2]));
+        usual = std::max(usual, std::fabs(always[i] - always[i - 2]));
+    }
+    CHECK(jump < 1.1f * usual);
+    double apart = 0.0;
+    double whole = 0.0;
+    for (size_t i = (frames / 2 + static_cast<size_t>(rate / 2)) * 2; i < out.size(); ++i) {
+        apart += (out[i] - always[i]) * (out[i] - always[i]);
+        whole += always[i] * always[i];
+    }
+    CHECK(10.0 * std::log10(apart / whole + 1e-20) < -60.0);
+    return true;
+}
+
+/** 调头的大小时放的声音：从两只耳朵同时听到，到左耳早得越来越多；一样响，接起来没有缝 */
+bool testBesideEarMovesOutwards() {
+    for (const double size : {0.0, 0.5, 1.0, 1.6}) {
+        const auto loop = besideEar(size, 65536, 48000);
+        CHECK(loop.size() == 65536 * 2);
+        // 环绕音箱到两只耳朵差 0.6 毫秒，越往高频收得越多，这一段平均约九成
+        CHECK(std::fabs(laterOnTheRight(loop, 48000.0, 0) - 0.545 * size) < 0.03);
+        double left = 0.0;
+        double right = 0.0;
+        float jump = 0.0f;
+        for (size_t i = 0; i < loop.size(); i += 2) {
+            left += loop[i] * loop[i];
+            right += loop[i + 1] * loop[i + 1];
+            jump = std::max(jump, i > 0 ? std::fabs(loop[i] - loop[i - 2]) : 0.0f);
+        }
+        CHECK(left > 1.3 * right);
+        CHECK(std::fabs(std::sqrt((left + right) / static_cast<double>(loop.size())) - 0.05) < 1e-4);
+        CHECK(std::fabs(loop[0] - loop[loop.size() - 2]) <= jump);
+    }
+    CHECK(besideEar(1.0, 1000, 48000).empty() && besideEar(1.0, 4096, 0).empty());
+    return true;
+}
+
 /** 六声道里身后两个占多少，只看 [from, to) 秒 */
 double behindIn(const std::vector<float>& six, double rate, double from, double to) {
     double all = 0.0;
@@ -2503,6 +2645,7 @@ bool testRenderingDoesNotAllocate() {
         Taste taste;
         taste.behind = static_cast<float>(at % 3);
         taste.voice = static_cast<float>(at % 5);
+        taste.head = 0.9f + 0.1f * static_cast<float>(at % 3);
         renderer.season(taste);
     }
     renderer.start(1.0);
@@ -2613,6 +2756,9 @@ int main(int argc, char** argv) {
         {"limiter keeps its pace", testLimiterKeepsItsPace},
         {"limiter stays steady in loud songs", testLimiterStaysSteadyInLoudSongs},
         {"own rendering is as loud as the song", testOwnRenderingIsAsLoudAsTheSong},
+        {"head size moves only the sides", testHeadSizeMovesOnlyTheSides},
+        {"head size can change while playing", testHeadSizeCanChangeWhilePlaying},
+        {"beside the ear moves outwards", testBesideEarMovesOutwards},
         {"takes differ only in place and room", testTakesDifferOnlyInPlaceAndRoom},
         {"quiet takes are equally loud", testQuietTakesAreEquallyLoud},
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
