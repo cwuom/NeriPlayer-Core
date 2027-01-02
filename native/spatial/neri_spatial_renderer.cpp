@@ -94,7 +94,7 @@ float between(float value, float least, float most, float otherwise) { return st
 } // namespace
 
 bool Taste::operator==(const Taste& other) const {
-    const auto all = [](const Taste& it) { return std::tie(it.way, it.calibrate, it.voice, it.drums, it.bass, it.others, it.low, it.high, it.centre, it.behind, it.drumsBehind, it.open, it.tone, it.balance, it.room); };
+    const auto all = [](const Taste& it) { return std::tie(it.way, it.calibrate, it.voice, it.drums, it.bass, it.others, it.low, it.high, it.centre, it.behind, it.drumsBehind, it.open, it.tone, it.balance, it.room, it.head); };
     return all(*this) == all(other);
 }
 
@@ -110,6 +110,7 @@ Taste Taste::sane() const {
     out.open = between(open, 0.0f, 2.0f, usual.open);
     out.tone = between(tone, 0.0f, 1.0f, usual.tone);
     out.room = between(room, 0.0f, 2.0f, usual.room);
+    out.head = between(head, 1.0f - kHeadApart, 1.0f + kHeadApart, usual.head);
     return out;
 }
 
@@ -312,6 +313,7 @@ SpatialRenderer::SpatialRenderer(std::shared_ptr<const SpatialMap> map, bool usa
 
 void SpatialRenderer::prepareHead() {
     const auto bins = static_cast<size_t>(size_ / 2 + 1);
+    ownEars_ = ownEarTable(taste_.head);
     for (size_t ear = 0; ear < 2; ++ear) {
         earRe_[ear].resize(bins);
         earIm_[ear].resize(bins);
@@ -323,7 +325,7 @@ void SpatialRenderer::prepareHead() {
         }
         for (size_t bin = 0; bin < bins; ++bin) {
             const double hz = static_cast<double>(bin) * sampleRate_ / size_;
-            const ToEars ears = toEars(static_cast<Speaker>(speaker), hz);
+            const ToEars ears = toEars(static_cast<Speaker>(speaker), hz, taste_.head);
             // 补音色的时候不算这一份，不然刚加上又被补平了
             const float turned = turnedTone(static_cast<Speaker>(speaker), hz);
             head_[speaker][0].re[bin] = turned * ears.close.real();
@@ -339,7 +341,11 @@ void SpatialRenderer::season(const Taste& taste) {
     if (next == taste_) {
         return;
     }
+    const bool refit = direct_ && valid_ && next.head != taste_.head;
     taste_ = next;
+    if (refit) {
+        prepareHead();
+    }
     if (valid_) {
         prepareTone();
     }
@@ -400,7 +406,7 @@ void SpatialRenderer::prepareTone() {
     }
     const auto drumsBack = [&](double hz) { return taste_.drumsBehind * risingBetween(hz, kPlacedFrom, kPlacedFull); };
     const auto centred = [&](double hz) { return direct_ ? 1.0f : taste_.centre * centredAt(hz); };
-    const auto& ears = direct_ ? ownEarTable() : measured_ ? measured_->bands : earTable();
+    const auto& ears = direct_ ? ownEars_ : measured_ ? measured_->bands : earTable();
     // 量得准的地方才按量出来的补，交界处慢慢过渡
     const auto known = [&](double hz) { return measured_ ? risingBetween(hz, measured_->from, measured_->from * 1.4) : 1.0f; };
     const auto tuned = [&](double hz) { return measured_ ? gainOf(taste_.tone * measured_->tunedAt(hz)) : 1.0f; };
