@@ -231,7 +231,6 @@ Scene randomScene(Random& random, int cells) {
     Scene scene;
     scene.recipe.openFront = static_cast<float>(random.next() % 70u) * 0.05f;
     scene.recipe.openAround = static_cast<float>(random.next() % 140u) * 0.05f;
-    scene.recipe.room = static_cast<float>(random.next() % 160u) * -0.25f;
     scene.recipe.lift = (static_cast<float>(random.next() % 121u) - 60.0f) * 0.1f;
     scene.recipe.sung = static_cast<float>(random.next() % 256u) / 255.0f;
     scene.recipe.topMiddle = (static_cast<float>(random.next() % 200u) - 100.0f) * 0.1f;
@@ -277,7 +276,6 @@ bool testMapRoundTrip() {
     CHECK(map->recipe().plain == scene.recipe.plain);
     CHECK(std::fabs(map->recipe().low - scene.recipe.low) < 0.06f);
     CHECK(std::fabs(map->recipe().high - scene.recipe.high) < 0.06f);
-    CHECK(std::fabs(map->recipe().room - scene.recipe.room) < 0.001f);
     CHECK(std::fabs(map->recipe().lift - scene.recipe.lift) < 0.001f);
     CHECK(std::fabs(map->recipe().sung - scene.recipe.sung) < 0.001f);
     CHECK(std::fabs(map->recipe().topMiddle - scene.recipe.topMiddle) < 0.001f);
@@ -286,7 +284,6 @@ bool testMapRoundTrip() {
         CHECK(std::fabs(map->recipe().middleRises[strength] - scene.recipe.middleRises[strength]) < 0.001f);
         CHECK(std::fabs(map->recipe().earRises[strength] - scene.recipe.earRises[strength]) < 0.001f);
     }
-    CHECK(std::fabs(map->recipe().near - scene.recipe.near) < 0.003f);
     for (int place = 0; place < kPlaces; ++place) {
         for (int group = 0; group < kGroups; ++group) {
             const PlaceSound& want = scene.sounds[place][group];
@@ -351,7 +348,7 @@ bool testWrongLengthIsRefused() {
     return true;
 }
 
-/** 环绕音箱的低音在耳边会发虚，分析时就不能分出去；自己渲染时低音也不经过头部 */
+/** 环绕音箱的低音在耳边会发虚，分析时就不能分出去；自己渲染时低音也不经过头部，往上的全都要经过 */
 bool testBassStaysInFront() {
     const double rate = 48000.0;
     const auto heard = [&](double hz, Room room) {
@@ -360,6 +357,10 @@ bool testBassStaysInFront() {
             in[0][i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * hz * static_cast<double>(i) / rate));
         }
         SpatialRenderer renderer(mapOf(in, kOnlyOther, rate), rate, 1024, room);
+        // 只放一个音高时，房间声会和它互相抵消，看不出摆在哪里
+        Taste taste;
+        taste.room = 0.0f;
+        renderer.season(taste);
         const auto out = renderAll(renderer, in);
         const size_t from = 9600;
         const auto of = [&](int channel) { return power(out, channel, from, renderer.channels()); };
@@ -370,7 +371,8 @@ bool testBassStaysInFront() {
         for (const double hz : {40.0, 80.0, 105.0}) {
             CHECK(heard(hz, room) < 1e-3);
         }
-        CHECK(heard(400.0, room) > (room == Room::kOwn ? 0.1 : 0.3));
+        // 左右完全不同是最宽的歌，也要全部摆位：有一半原样进耳朵的话，另一只耳朵听到的不到 0.1
+        CHECK(heard(400.0, room) > 0.3);
     }
     return true;
 }
@@ -558,16 +560,15 @@ bool testEveryPlaceIsAsLoudAsBefore() {
         }
     }
     for (const Mix& mix : {kOnlyVoice, kOnlyDrums, kOnlyOther}) {
-        for (const auto& [where, room] : {std::pair(Room::kFromSystem, Recipe::kNoRoom), std::pair(Room::kOwn, Recipe::kNoRoom), std::pair(Room::kOwn, -15.0f), std::pair(Room::kOwn, -10.0f)}) {
+        for (const auto& [where, room] : {std::pair(Room::kFromSystem, 0.0f), std::pair(Room::kOwn, 0.0f), std::pair(Room::kOwn, 1.0f)}) {
             const auto song = listen(in, rate);
             Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, mix)));
-            scene.recipe.room = room;
-            scene.recipe.near = 0.0f;
             SpatialRenderer renderer(decode(scene), rate, 1024, where);
             Taste taste;
-            taste.room = room == Recipe::kNoRoom ? 0.0f : 1.0f;
+            taste.room = room;
             renderer.season(taste);
             const auto after = atTheEars(renderAll(renderer, in), rate, where);
+            const bool placed = where == Room::kOwn && mix != kOnlyVoice;
             double whole = 0.0;
             int first = 6;
             // 250 Hz 以下一半直接送、一半从音箱放，不是这里要看的
@@ -576,42 +577,16 @@ bool testEveryPlaceIsAsLoudAsBefore() {
             }
             for (int group = first; group < kGroups - 1; ++group) {
                 const double change = 10.0 * std::log10(after[group] / before[group]) - 20.0 * std::log10(SpatialRenderer::kHeadroom);
-                CHECK(std::fabs(change) < 1.25);
+                // 自己渲染时还有方向带来的音色：前后各有多少，就在两条曲线之间
+                const auto turned = [&](Speaker speaker) { return placed ? 20.0 * std::log10(turnedTone(speaker, groupCentre(group))) : 0.0; };
+                CHECK(change > std::min(turned(kFrontSpeaker), turned(kAroundSpeaker)) - 1.25);
+                CHECK(change < std::max(turned(kFrontSpeaker), turned(kAroundSpeaker)) + 1.25);
                 whole += change / (kGroups - 1 - first);
             }
-            // 耳边表一段只有一个平均值，有反射时偏高；用逐个频率的真实耳形算，差不到 0.1 dB
-            CHECK(std::fabs(whole) < (room == Recipe::kNoRoom ? 0.15 : 0.4));
+            // 方向带来的音色、房间声都不能让整首变响变轻
+            CHECK(std::fabs(whole) < 0.25);
         }
     }
-    return true;
-}
-
-/** 四周的乐器越窄，加的反射越多；本来就宽的、四周没有声音的只加最少的 */
-bool testNarrowBackingGetsMoreRoom() {
-    const double rate = 44100.0;
-    const auto frames = static_cast<size_t>(rate * 4);
-    const Stereo wide = wideBacking(frames, rate);
-    Stereo narrow = wide;
-    narrow[1] = narrow[0];
-    Stereo between = wide;
-    Stereo opposite = narrow;
-    for (size_t i = 0; i < frames; ++i) {
-        between[1][i] = 0.6f * wide[0][i] + 0.8f * wide[1][i];
-        opposite[1][i] = -opposite[0][i];
-    }
-    const auto roomFor = [&](const Stereo& in, const Mix& mix) {
-        const auto song = listen(in, rate);
-        return sceneOf(*song, evenShares(*song, mix)).recipe.room;
-    };
-    const float most = roomFor(narrow, kOnlyOther);
-    const float middle = roomFor(between, kOnlyOther);
-    const float little = roomFor(wide, kOnlyOther);
-    CHECK(most <= -10.0f + 0.001f);
-    CHECK(most > middle + 2.0f);
-    CHECK(middle > little + 2.0f);
-    CHECK(roomFor(opposite, kOnlyOther) == -24.0f);
-    CHECK(roomFor(narrow, kOnlyVoice) == -24.0f);
-    CHECK(roomFor(silence(frames), kOnlyOther) == -24.0f);
     return true;
 }
 
@@ -640,7 +615,6 @@ bool testVoiceGoesToTheCentreAndBackingAround() {
     const auto heard = [&](const Mix& mix) {
         const auto song = listen(backing, rate);
         Scene scene = sceneOf(*song, evenShares(*song, mix));
-        scene.recipe.near = 0.0f;
         scene.recipe.plain = false;
         SpatialRenderer renderer(decode(scene), rate, 1024, Room::kFromSystem);
         return renderAll(renderer, backing);
@@ -673,6 +647,20 @@ bool testVoiceReachesTheEarsAsRecorded() {
         CHECK(std::fabs(out[i * 2] - in[0][i] * SpatialRenderer::kHeadroom) < 1e-4f);
         CHECK(std::fabs(out[i * 2 + 1] - in[1][i] * SpatialRenderer::kHeadroom) < 1e-4f);
     }
+    return true;
+}
+
+/** 方向带来的音色：1 kHz 以下没有，往上前后两处一个多一个就少，加起来不变，最多差到几 dB */
+bool testDirectionsSoundDifferentButEven() {
+    for (double hz = 20.0; hz < 24000.0; hz *= 1.01) {
+        const float front = turnedTone(kFrontSpeaker, hz);
+        const float around = turnedTone(kAroundSpeaker, hz);
+        CHECK(std::fabs((front * front + around * around) / 2.0f - 1.0f) < 0.02f);
+        CHECK(hz > 1000.0 || (front == 1.0f && around == 1.0f));
+        CHECK(std::fabs(20.0f * std::log10(front)) < 6.0f && std::fabs(20.0f * std::log10(around)) < 8.0f);
+    }
+    CHECK(turnedTone(kFrontSpeaker, 8000.0) < 0.75f);
+    CHECK(turnedTone(kAroundSpeaker, 4000.0) < 0.75f);
     return true;
 }
 
@@ -714,10 +702,10 @@ bool testSoundsReachTheEarsLikeRealSpeakers() {
             CHECK(left.size() == frames * 2);
             for (const double hz : {400.0, 900.0, 1700.0, 3100.0, 6300.0, 11000.0}) {
                 const ToEars ears = toEars(kFrontSpeaker, hz);
-                // 只有先后和强弱，没有音色：两只耳朵一共收到的和放出来的一样多
+                // 只有先后和强弱，音色单独算：两只耳朵一共收到的和放出来的一样多
                 CHECK(std::fabs(std::norm(ears.close) + std::norm(ears.far) - 1.0f) < 1e-5f);
                 CHECK(std::norm(ears.close) > std::norm(ears.far));
-                const double scale = 0.5 * SpatialRenderer::kHeadroom;
+                const double scale = 0.5 * SpatialRenderer::kHeadroom * turnedTone(kFrontSpeaker, hz);
                 CHECK(std::abs(toneAt(left, 0, at, hz, rate) - scale * std::complex<double>(ears.close)) < 0.02);
                 CHECK(std::abs(toneAt(left, 1, at, hz, rate) - scale * std::complex<double>(ears.far)) < 0.02);
             }
@@ -933,22 +921,6 @@ bool testOddToneIsPulledBack() {
     CHECK(harsh.low == 0.0f && harsh.high == -1.5f);
     CHECK(recipe(12.0, -40.0).low == -1.5f);
     CHECK(recipe(12.0, -40.0).high == 0.75f);
-    return true;
-}
-
-/** 本来就宽的歌要留一部分原来的样子，窄的全部摆开 */
-bool testWideSongsKeepSomeOfTheRecording() {
-    const double rate = 44100.0;
-    const auto frames = static_cast<size_t>(rate * 4);
-    const Stereo wide = wideBacking(frames, rate);
-    Stereo narrow = wide;
-    narrow[1] = narrow[0];
-    const auto nearFor = [&](const Stereo& in) {
-        const auto song = listen(in, rate);
-        return sceneOf(*song, evenShares(*song, kOnlyOther)).recipe.near;
-    };
-    CHECK(nearFor(narrow) == 0.0f);
-    CHECK(nearFor(wide) == 0.5f);
     return true;
 }
 
@@ -1372,6 +1344,7 @@ bool testEverySoundHasABitOfRoom() {
         double right = 0.0;
         double both = 0.0;
         double loudest = 0.0;
+        double early = 0.0;
         double late = 0.0;
         for (size_t i = 0; i < click[0].size(); ++i) {
             const double l = usual[i * 2] - dry[i * 2];
@@ -1381,11 +1354,12 @@ bool testEverySoundHasABitOfRoom() {
             right += r * r;
             both += l * r;
             loudest += std::pow(most[i * 2] - dry[i * 2], 2.0) + std::pow(most[i * 2 + 1] - dry[i * 2 + 1], 2.0);
+            early += i < 15000 + 560 ? l * l + r * r : 0.0;
             late += i > 15000 + 4300 ? l * l + r * r : 0.0;
         }
         const double level = 10.0 * std::log10((left + right) / direct);
-        // 一声脉冲大半在 7 kHz 以上，那里墙会吸掉
-        CHECK(level > -27.0 && level < -18.0);
+        CHECK(level > -19.0 && level < -11.0);
+        CHECK(early < 1e-3 * (left + right));
         CHECK(std::fabs(10.0 * std::log10(loudest / (left + right)) - 6.0) < 0.1);
         CHECK(std::fabs(10.0 * std::log10(left / right)) < 1.5);
         CHECK(std::fabs(both) < 0.5 * std::sqrt(left * right));
@@ -1444,7 +1418,6 @@ bool testRoomCanBeLeftToTheSystem() {
     Stereo click = silence(30000);
     click[0][15000] = 0.5f;
     Scene scene;
-    scene.recipe.room = -6.0f;
     scene.middle.assign(20, {});
     scene.around.assign(20, {});
     for (auto& cell : scene.around) {
@@ -1458,7 +1431,7 @@ bool testRoomCanBeLeftToTheSystem() {
         const auto out = renderAll(renderer, click);
         const auto channels = static_cast<size_t>(renderer.channels());
         double sum = 0.0;
-        for (size_t i = 15000 + 400; i < 15000 + 1100; ++i) {
+        for (size_t i = 15000 + 600; i < 15000 + 3900; ++i) {
             for (size_t channel = 0; channel < channels; ++channel) {
                 sum += std::fabs(out[i * channels + channel]);
             }
@@ -2347,6 +2320,7 @@ int main(int argc, char** argv) {
         {"voice goes to the centre and backing around", testVoiceGoesToTheCentreAndBackingAround},
         {"voice reaches the ears as recorded", testVoiceReachesTheEarsAsRecorded},
         {"sounds reach the ears like real speakers", testSoundsReachTheEarsLikeRealSpeakers},
+        {"directions sound different but even", testDirectionsSoundDifferentButEven},
         {"voice and backing are balanced", testVoiceAndBackingAreBalanced},
         {"balance keeps the loudness", testBalanceKeepsTheLoudness},
         {"balance is the same all song long", testBalanceIsTheSameAllSongLong},
@@ -2354,7 +2328,6 @@ int main(int argc, char** argv) {
         {"measured ears are checked", testMeasuredEarsAreChecked},
         {"measured ears shape the voice", testMeasuredEarsShapeTheVoice},
         {"measured ears are for the system", testMeasuredEarsAreForTheSystem},
-        {"wide songs keep some of the recording", testWideSongsKeepSomeOfTheRecording},
         {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},
         {"the way can be chosen while playing", testTheWayCanBeChosenWhilePlaying},
         {"faint backing is not blown up", testFaintBackingIsNotBlownUp},
@@ -2366,7 +2339,6 @@ int main(int argc, char** argv) {
         {"each sound has its own strength", testEachSoundHasItsOwnStrength},
         {"plain spread keeps the recording", testPlainSpreadKeepsTheRecording},
         {"every place is as loud as before", testEveryPlaceIsAsLoudAsBefore},
-        {"narrow backing gets more room", testNarrowBackingGetsMoreRoom},
         {"every sound has a bit of room", testEverySoundHasABitOfRoom},
         {"a closed room keeps nothing", testAClosedRoomKeepsNothing},
         {"mixed sounds do not cancel", testMixedSoundsDoNotCancel},

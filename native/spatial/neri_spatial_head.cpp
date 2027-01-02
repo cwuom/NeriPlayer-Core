@@ -1,5 +1,6 @@
 #include "spatial/neri_spatial_head.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace neri::spatial {
@@ -17,6 +18,13 @@ struct Measured {
 constexpr Measured kMeasured{
 #include "spatial/neri_spatial_head.inc"
 };
+
+constexpr double kTurnedFrom = 1000.0;
+constexpr double kTurnedPerOctave = 12.0;
+constexpr int kTurnedPoints = 49;
+constexpr std::array<std::array<float, kTurnedPoints>, kSpeakers> kTurned{{
+#include "spatial/neri_spatial_turn.inc"
+}};
 
 /** 近的、远的那只耳朵各收到多大，平方和是 1 */
 std::array<float, 2> levelsAt(Speaker speaker, double hz) {
@@ -79,22 +87,13 @@ ToEars toEars(Speaker speaker, double hz) {
     return {at(0), at(1)};
 }
 
-std::array<EarShare, 2> reflectedToEars(Speaker speaker) {
-    // 墙上反射回来的主要是这一段
-    constexpr double kFrom = 250.0;
-    constexpr double kTo = 7000.0;
-    std::array<float, 2> sum{};
-    int count = 0;
-    for (int group = 0; group < kGroups; ++group) {
-        if (groupCentre(group) >= kFrom && groupCentre(group) < kTo) {
-            const auto levels = levelsAt(speaker, groupCentre(group));
-            sum[0] += levels[0] * levels[0];
-            sum[1] += levels[1] * levels[1];
-            ++count;
-        }
-    }
-    const auto at = static_cast<size_t>(speaker) * 2;
-    return {EarShare{kMeasured.late[at], std::sqrt(sum[0] / static_cast<float>(count))}, EarShare{kMeasured.late[at + 1], std::sqrt(sum[1] / static_cast<float>(count))}};
+float turnedTone(Speaker speaker, double hz) {
+    const double at = std::clamp(std::log2(std::max(hz, 1.0) / kTurnedFrom) * kTurnedPerOctave, 0.0, static_cast<double>(kTurnedPoints - 1));
+    const int low = std::min(static_cast<int>(at), kTurnedPoints - 2);
+    const auto part = static_cast<float>(at - low);
+    const auto& curve = kTurned[speaker];
+    const auto from = static_cast<size_t>(low);
+    return std::pow(10.0f, (curve[from] + (curve[from + 1] - curve[from]) * part) / 20.0f);
 }
 
 const std::array<Ear, kFineBands>& ownEarTable() {

@@ -29,7 +29,7 @@ Authors of these files before the move, from the commits of both repositories: [
 
 `native/spatial/neri_spatial_head.inc` holds 72 numbers used when the app renders for headphones itself: how much later and how much quieter a sound from the front and from the sides reaches the far ear, for 34 groups of frequencies. They were computed on 2 January 2027 from the [HRTF measurements of a KEMAR dummy head](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin, MIT Media Lab, 1994, which may be used without restrictions as long as the authors are cited. The set `diffuse.zip` at elevation 0 was used, at 45° and 110°, and the peaks that belong to the dummy's own ears were smoothed out. The measurements themselves are not included.
 
-`native/spatial/neri_spatial_room.inc` lists 2 × 32 short reflections between 3 and 25 milliseconds: when each one arrives, at which loudspeaker, and how strong it is. They were computed on 1 January 2027: starting from random numbers, an optimizer moved them until the two ears together hear an even loudness at every pitch while each ear hears something different. They do not describe a real room.
+`native/spatial/neri_spatial_turn.inc` holds 98 numbers used together with them: how much louder or quieter each pitch from 1 to 16 kHz is when the same sound comes from the front (30°) or from behind the side (110°), compared with the average of the two. They were computed on 2 January 2027 from the same KEMAR measurements (set `diffuse.zip`, elevation 0) and smoothed to a third of an octave.
 
 ## Trained data
 

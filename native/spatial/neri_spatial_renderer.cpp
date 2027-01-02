@@ -18,9 +18,9 @@ constexpr float kGain = SpatialRenderer::kHeadroom / kOverlap;
 /** 对得上和对不上之间，半秒走完 */
 constexpr float kTrustStep = 1.0f / 22.0f;
 
-/** 反射里 250 Hz 以下不要，7 kHz 以上慢慢减弱 */
+/** 反射里 250 Hz 以下不要，再低就糊；高音几乎不削，听得出在一间屋子里主要靠它 */
 constexpr double kWallLow = 250.0;
-constexpr double kWallHigh = 7000.0;
+constexpr double kWallHigh = 30000.0;
 /** 低音听不出方向，左右相反的从音箱的位置放出来还会互相抵消：这以下照原曲，到 kPlacedFull 才全部摆位 */
 constexpr double kPlacedFrom = 120.0;
 constexpr double kPlacedFull = 250.0;
@@ -35,34 +35,23 @@ constexpr float kMostStrength = 6.0f;
 constexpr float kMostApart = 9.0f;
 /** 推算的最高点留到这么多 dB，再加上整体的 2 dB 余量就是 −0.5。零星超出来的由限幅器收；定高了会发破，定低了白白变小声 */
 constexpr float kHottest = 1.5f;
+/** 自己渲染时还要加上房间声和方向带来的音色，推算里没有这两样，多留一些 */
+constexpr float kOwnHottest = -1.5f;
 /** 限幅器收完以后多久放开一大半，单位秒 */
 constexpr double kRelease = 0.4;
 
-struct Reflection {
-    float milliseconds;
-    int speaker;
-    float gain;
-};
-constexpr int kReflections = 32;
-/** 接在后面的碎反射：从几毫秒到几毫秒，多密，轻 60 dB 要多久，占房间里的几成 */
-constexpr double kTailFrom = 20.0;
-constexpr double kTailTo = 90.0;
-/** 人声和鼓的从这里开始。再早就和直达声混成一个，音色会变 */
-constexpr double kRestFrom = 5.0;
-constexpr double kTailStep = 1.0;
-constexpr double kTailFades = 250.0;
-constexpr float kTailShare = 0.4f;
-/** 摆法里存的大小只管前面那段，而且按表里原来的数算；换算成整间房间一共多大要加这么多 dB */
-constexpr float kTableGain = 6.7f;
-constexpr uint32_t kTailSeed = 20270102;
-/** 鼓和人声比直达声小这么多 dB。人声再大就远了，鼓再大就软了 */
-constexpr float kVoiceRoom = -17.0f;
-constexpr float kDrumsRoom = -20.0f;
+/** 房间声：直达声过后先空这么多毫秒再开始，到多久为止，多密，轻 60 dB 要多久。紧贴着直达声会混成一个，音色就变了 */
+constexpr double kRoomFrom = 13.0;
+constexpr double kRoomTo = 90.0;
+constexpr double kRoomStep = 0.5;
+constexpr double kRoomFades = 170.0;
+constexpr uint32_t kRoomSeed = 20270102;
+/** 各比直达声小这么多 dB。人声再大就远了，鼓再大就软了 */
+constexpr float kOthersRoom = -8.5f;
+constexpr float kVoiceRoom = -15.5f;
+constexpr float kDrumsRoom = -12.0f;
 /** 还没有摆法、分不出谁是谁的时候 */
 constexpr float kWholeRoom = -18.0f;
-constexpr std::array<std::array<Reflection, kReflections>, 2> kRoomTable{{
-#include "spatial/neri_spatial_room.inc"
-}};
 
 float gainOf(float db) { return std::pow(10.0f, db / 20.0f); }
 
@@ -212,55 +201,28 @@ SpatialRoom::SpatialRoom(double sampleRate, int maxCount) {
     if (maxCount <= 0) {
         return;
     }
-    // 近耳比正前方的声音还早一点到，整体往后挪，不取还没来的声音
-    float earliest = 0.0f;
-    for (const Speaker speaker : {kFrontSpeaker, kAroundSpeaker}) {
-        earliest = std::min(earliest, reflectedToEars(speaker)[0].milliseconds);
-    }
-    uint32_t dice = kTailSeed;
+    uint32_t dice = kRoomSeed;
     const auto roll = [&] {
         dice ^= dice << 13;
         dice ^= dice >> 17;
         dice ^= dice << 5;
         return static_cast<double>(dice) / 4294967296.0;
     };
-    for (size_t source = 0; source < kSources; ++source) {
-        auto& taps = taps_[source];
-        const auto add = [&](double milliseconds, int ear, float gain) {
-            const auto delay = static_cast<int>(std::lround(milliseconds * sampleRate / 1000.0));
-            taps.push_back({delay, ear, gain});
-            longest_ = std::max(longest_, delay);
-        };
-        // 从 first 起的这一段，合起来一共要有 share 这么多能量
-        const auto settle = [&](size_t first, float share) {
-            float power = 0.0f;
-            for (size_t i = first; i < taps.size(); ++i) {
-                power += taps[i].gain * taps[i].gain;
-            }
-            for (size_t i = first; i < taps.size(); ++i) {
-                taps[i].gain *= std::sqrt(share / power);
-            }
-        };
-        const bool rest = source == kRest;
-        if (!rest) {
-            for (const Reflection& one : kRoomTable[source]) {
-                // 0 左前 1 右前 2 左环绕 3 右环绕
-                const auto shares = reflectedToEars(one.speaker < 2 ? kFrontSpeaker : kAroundSpeaker);
-                for (int which = 0; which < 2; ++which) {
-                    const EarShare& share = shares[static_cast<size_t>(which)];
-                    add(one.milliseconds + share.milliseconds - earliest, which == 0 ? one.speaker % 2 : 1 - one.speaker % 2, one.gain * share.gain);
-                }
-            }
-            settle(0, 1.0f - kTailShare);
-        }
-        const size_t first = taps.size();
+    for (auto& taps : taps_) {
+        float power = 0.0f;
         for (int ear = 0; ear < 2; ++ear) {
-            for (double from = rest ? kRestFrom : kTailFrom; from < kTailTo; from += kTailStep) {
-                const double at = from + roll() * kTailStep;
-                add(at, ear, static_cast<float>((roll() < 0.5 ? -1.0 : 1.0) * std::pow(10.0, -3.0 * at / kTailFades)));
+            for (double from = kRoomFrom; from < kRoomTo; from += kRoomStep) {
+                const double at = from + roll() * kRoomStep;
+                const auto gain = static_cast<float>((roll() < 0.5 ? -1.0 : 1.0) * std::pow(10.0, -3.0 * at / kRoomFades));
+                const auto delay = static_cast<int>(std::lround(at * sampleRate / 1000.0));
+                taps.push_back({delay, ear, gain});
+                longest_ = std::max(longest_, delay);
+                power += gain * gain;
             }
         }
-        settle(first, rest ? 1.0f : kTailShare);
+        for (Tap& tap : taps) {
+            tap.gain /= std::sqrt(power);
+        }
     }
     for (auto& source : history_) {
         source.resize(static_cast<size_t>(longest_ + maxCount));
@@ -352,11 +314,14 @@ void SpatialRenderer::prepareHead() {
             one.im.resize(bins);
         }
         for (size_t bin = 0; bin < bins; ++bin) {
-            const ToEars ears = toEars(static_cast<Speaker>(speaker), static_cast<double>(bin) * sampleRate_ / size_);
-            head_[speaker][0].re[bin] = ears.close.real();
-            head_[speaker][0].im[bin] = ears.close.imag();
-            head_[speaker][1].re[bin] = ears.far.real();
-            head_[speaker][1].im[bin] = ears.far.imag();
+            const double hz = static_cast<double>(bin) * sampleRate_ / size_;
+            const ToEars ears = toEars(static_cast<Speaker>(speaker), hz);
+            // 补音色的时候不算这一份，不然刚加上又被补平了
+            const float turned = turnedTone(static_cast<Speaker>(speaker), hz);
+            head_[speaker][0].re[bin] = turned * ears.close.real();
+            head_[speaker][0].im[bin] = turned * ears.close.imag();
+            head_[speaker][1].re[bin] = turned * ears.far.real();
+            head_[speaker][1].im[bin] = turned * ears.far.imag();
         }
     }
 }
@@ -406,7 +371,7 @@ float SpatialRenderer::roomLeft() const {
     const float ear = recipe.topEar + riseOf(recipe.earRises, more);
     // 正中那个声道只有交给系统时才有，自己渲染的一开始就合到了耳朵里
     const float top = direct_ ? ear : std::max(ear, recipe.topMiddle + riseOf(recipe.middleRises, more));
-    return gainOf(std::min(0.0f, kHottest - top));
+    return gainOf(std::min(0.0f, (direct_ ? kOwnHottest : kHottest) - top));
 }
 
 bool SpatialRenderer::places() const { return map_ != nullptr && (taste_.way == Taste::Way::kPlaced || (taste_.way == Taste::Way::kAuto && !map_->recipe().plain)); }
@@ -420,7 +385,7 @@ void SpatialRenderer::prepareTone() {
     const std::array<float, 2> depth{recipe.openFront * taste_.open, recipe.openAround * taste_.open};
     const float limit = gainOf(kToneLimit);
     if (direct_) {
-        sent_.others = taste_.room * (map_ != nullptr && recipe.room > Recipe::kNoRoom ? gainOf(recipe.room + kTableGain) : 0.0f);
+        sent_.others = taste_.room * gainOf(kOthersRoom);
         sent_.voice = taste_.room * gainOf(kVoiceRoom);
         sent_.drums = taste_.room * gainOf(kDrumsRoom);
         sent_.whole = taste_.room * gainOf(kWholeRoom);
@@ -509,7 +474,7 @@ void SpatialRenderer::prepareTone() {
         most_[band] = at(most);
     }
     const auto bins = static_cast<size_t>(size_ / 2 + 1);
-    for (std::vector<float>* each : {&wall_, &plain_, &past_, &near_, &clear_, &shelf_, &tone_, &centred_, &drumsFront_, &drumsBack_, &lean_[0][0], &lean_[0][1], &lean_[1][0], &lean_[1][1]}) {
+    for (std::vector<float>* each : {&wall_, &plain_, &past_, &clear_, &shelf_, &tone_, &centred_, &drumsFront_, &drumsBack_, &lean_[0][0], &lean_[0][1], &lean_[1][0], &lean_[1][1]}) {
         each->resize(bins);
     }
     for (size_t bin = 0; bin < bins; ++bin) {
@@ -520,7 +485,6 @@ void SpatialRenderer::prepareTone() {
         const float through = direct_ ? risingBetween(hz, kPlacedFrom, kPlacedFull) : 1.0f;
         plain_[bin] = at(plain) * through;
         past_[bin] = 1.0f - through;
-        near_[bin] = std::max(recipe.near, past_[bin]);
         tone_[bin] = at(middle);
         shelf_[bin] = gainOf(shelfAt(hz, deeper, brighter));
         centred_[bin] = centred(hz);
@@ -674,10 +638,10 @@ void SpatialRenderer::shapePlaces(double at) {
         clear_[bin] = std::min(1.0f, rest * rest);
         gain_[kCentreLane][bin] *= tone_[bin] * trust_;
         for (const Lane lane : {kFrontLane, kNearbyLane, kBehindLane, kSendLane}) {
-            gain_[lane][bin] *= trust_ * (1.0f - (direct_ ? near_[bin] : 0.0f));
+            gain_[lane][bin] *= trust_ * (1.0f - (direct_ ? past_[bin] : 0.0f));
         }
         if (direct_) {
-            gain_[kCentreLane][bin] += rest * trust_ * near_[bin];
+            gain_[kCentreLane][bin] += rest * trust_ * past_[bin];
         }
     }
 }

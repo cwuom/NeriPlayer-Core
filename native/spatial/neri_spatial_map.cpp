@@ -12,9 +12,8 @@ namespace {
 constexpr std::array<uint8_t, 4> kMagic{'N', 'S', 'P', '2'};
 /** 标志、版本、格数、校验和 */
 constexpr size_t kHeaderSize = 16;
-constexpr size_t kRecipeSize = 11 + 2 * kStrengths;
+constexpr size_t kRecipeSize = 9 + 2 * kStrengths;
 constexpr size_t kSoundSize = 3 * kPlaces * kGroups;
-constexpr float kRoomStep = 0.25f;
 constexpr float kShelfStep = 0.1f;
 constexpr float kRisePerByte = 0.025f;
 /** 几乎清唱的地方压人声时，剩下的那一点伴奏最多抬这么多 dB */
@@ -55,8 +54,6 @@ uint8_t byteOf(float value) { return static_cast<uint8_t>(std::clamp(std::lround
 void putSide(std::vector<uint8_t>& out, const Recipe& recipe, const PlaceSounds& sounds) {
     out.push_back(byteOf(recipe.openFront / kOpenStep));
     out.push_back(byteOf(recipe.openAround / kOpenStep));
-    out.push_back(byteOf(-recipe.room / kRoomStep));
-    out.push_back(byteOf(recipe.near * 200.0f));
     out.push_back(recipe.plain ? 1 : 0);
     out.push_back(byteOf(recipe.low / kShelfStep + 128.0f));
     out.push_back(byteOf(recipe.high / kShelfStep + 128.0f));
@@ -81,16 +78,14 @@ void putSide(std::vector<uint8_t>& out, const Recipe& recipe, const PlaceSounds&
 void getSide(const uint8_t* data, Recipe& recipe, PlaceSounds& sounds) {
     recipe.openFront = static_cast<float>(data[0]) * kOpenStep;
     recipe.openAround = static_cast<float>(data[1]) * kOpenStep;
-    recipe.room = static_cast<float>(data[2]) * -kRoomStep;
-    recipe.near = static_cast<float>(data[3]) / 200.0f;
-    recipe.plain = data[4] != 0;
-    recipe.low = (static_cast<float>(data[5]) - 128.0f) * kShelfStep;
-    recipe.high = (static_cast<float>(data[6]) - 128.0f) * kShelfStep;
-    recipe.lift = (static_cast<float>(data[7]) - 128.0f) * kShelfStep;
-    recipe.sung = static_cast<float>(data[8]) / 255.0f;
-    recipe.topMiddle = (static_cast<float>(data[9]) - 128.0f) * kShelfStep;
-    recipe.topEar = (static_cast<float>(data[10]) - 128.0f) * kShelfStep;
-    data += 11;
+    recipe.plain = data[2] != 0;
+    recipe.low = (static_cast<float>(data[3]) - 128.0f) * kShelfStep;
+    recipe.high = (static_cast<float>(data[4]) - 128.0f) * kShelfStep;
+    recipe.lift = (static_cast<float>(data[5]) - 128.0f) * kShelfStep;
+    recipe.sung = static_cast<float>(data[6]) / 255.0f;
+    recipe.topMiddle = (static_cast<float>(data[7]) - 128.0f) * kShelfStep;
+    recipe.topEar = (static_cast<float>(data[8]) - 128.0f) * kShelfStep;
+    data += 9;
     for (Rises* rises : {&recipe.middleRises, &recipe.earRises}) {
         for (float& rise : *rises) {
             rise = static_cast<float>(*data++) * kRisePerByte;

@@ -24,8 +24,6 @@ constexpr float kRisen = 1.9952623f;
 constexpr double kLeastAround = 0.02;
 /** 乐器左右像不到这么多，就是原曲已经够宽：盲听里重新摆不比原曲的左右更受欢迎 */
 constexpr float kWidest = 0.4f;
-constexpr float kRoomMiddle = -17.0f;
-constexpr float kRoomSlope = 18.0f;
 /** 音色只补差距的一半，原来怎么混的还听得出来 */
 constexpr float kHalfway = 0.5f;
 constexpr float kMostShelf = 1.5f;
@@ -56,14 +54,9 @@ constexpr double kLeastSung = 0.05;
 constexpr double kNearlyAll = 0.999;
 /** 换了地方的乐器补过音色，到耳边比按能量推算的再高这么多 dB（26 首流行歌平均） */
 constexpr float kEarMore = 0.7f;
-constexpr float kNearFrom = 0.75f;
-constexpr float kNearSlope = 1.2f;
-constexpr float kMostNear = 0.5f;
-constexpr float kLeastRoom = -24.0f;
-constexpr float kMostRoom = -10.0f;
-/** 反射主要落在这一段，只看这里有多窄 */
-constexpr double kRoomFrom = 300.0;
-constexpr double kRoomTo = 7000.0;
+/** 左右有多宽主要从这一段听出来 */
+constexpr double kWidthFrom = 300.0;
+constexpr double kWidthTo = 7000.0;
 
 /** 方向主要靠这一段听出来，前后各放多少也在这一段里算 */
 constexpr double kPlacedFrom = 300.0;
@@ -132,7 +125,7 @@ std::optional<float> SceneMaker::sameOf(const Groups& sums) {
     double same = 0.0;
     double all = 0.0;
     for (int group = 0; group < kGroups; ++group) {
-        if (groupCentre(group) < kRoomFrom || groupCentre(group) > kRoomTo) {
+        if (groupCentre(group) < kWidthFrom || groupCentre(group) > kWidthTo) {
             continue;
         }
         same += 2.0 * sums[group].re;
@@ -435,9 +428,6 @@ Scene SceneMaker::finish(const std::vector<float>& loudness) {
         }
     }
     const std::optional<float> same = sameOf(sums_[kAround]);
-    // 左右越像听着越窄，反射的好处越大；本来就宽的再加只会忽强忽弱。在 50 首有真分轨的歌上一半挑、另一半验过
-    scene_.recipe.room = same ? std::clamp(kRoomMiddle + kRoomSlope * (*same - 0.5f), kLeastRoom, kMostRoom) : kLeastRoom;
-    scene_.recipe.near = same ? std::clamp(kNearSlope * (kNearFrom - *same), 0.0f, kMostNear) : 0.0f;
     scene_.recipe.low = backToUsual(kDeep, kUsualDeep);
     scene_.recipe.high = std::min(backToUsual(kBright, kUsualBright), kMostBright);
     scene_.recipe.plain = around_ <= kLeastAround * all_ || same.value_or(0.0f) < kWidest;

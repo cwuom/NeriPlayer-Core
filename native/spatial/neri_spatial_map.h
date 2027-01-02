@@ -11,7 +11,7 @@
 namespace neri::spatial {
 
 /** 摆法的算法或者存法改了就加一，以前存的不再使用 */
-constexpr uint32_t kAlgorithmRevision = 6;
+constexpr uint32_t kAlgorithmRevision = 7;
 
 /** 声音摆在三处：人声和贝斯在正中，鼓在前面两侧，其余乐器在四周 */
 enum Place : int { kMiddle, kFront, kAround, kPlaces };
@@ -40,8 +40,6 @@ struct Recipe {
     /** 左右一样的鼓和乐器，轮流偏向两边最多差多少 dB；原本就宽的不用 */
     float openFront = 0.0f;
     float openAround = 0.0f;
-    /** 四周那一处的反射比直达声大多少 dB；不高于 kNoRoom 时没有反射 */
-    float room = -15.0f;
     /** 按这首歌校准：低音、高音各加多少 dB */
     float low = 0.0f;
     float high = 0.0f;
@@ -61,12 +59,9 @@ struct Recipe {
     /** 用户把某一样加大以后，这两处再涨多少。鼓声小的歌加鼓，最响的地方几乎不涨，用不着把别的都压下去 */
     Rises middleRises{};
     Rises earRises{};
-    /** 其余两处有多少照原曲直接送两只耳朵，0 到 1。本来就宽的歌全都换位置，反而没有原曲开阔 */
-    float near = 0.0f;
     /** 自动时左右原样铺开：乐器本来就宽，拆开再摆没有好处，或者几乎没有乐器可摆 */
     bool plain = false;
 
-    static constexpr float kNoRoom = -40.0f;
     /** 顶到这里或者更低的，不用留余量 */
     static constexpr float kQuiet = -12.0f;
 };

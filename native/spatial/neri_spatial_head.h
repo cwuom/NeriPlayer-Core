@@ -22,11 +22,12 @@ struct ToEars {
  */
 ToEars toEars(Speaker speaker, double hz);
 
-/** 反射只看时间差和强弱差：到两只耳朵各晚多少毫秒、多大 */
-struct EarShare {
-    float milliseconds, gain;
-};
-std::array<EarShare, 2> reflectedToEars(Speaker speaker);
+/**
+ * 同样的声音，从前面来比从侧后方来哪些频率响一些、哪些轻一些，是乘多少。前后两处的能量加起来不变，整首歌的音色就不变
+ *
+ * 只留宽的起伏，谁的耳朵都差不多；尖的那些因人而异，抹掉了
+ */
+float turnedTone(Speaker speaker, double hz);
 
 /** 和 earTable 一样的意思，用应用自己渲染时的头部数据算；中置不经过头部，那几项不用 */
 const std::array<Ear, kFineBands>& ownEarTable();

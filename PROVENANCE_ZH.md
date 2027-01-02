@@ -29,7 +29,7 @@
 
 `native/spatial/neri_spatial_head.inc` 是应用自己给耳机渲染时用的 72 个数：前方和两侧的声音到远的那只耳朵晚多少、轻多少，分 34 组频段。它们是 2027 年 1 月 2 日从 [KEMAR 假人头的 HRTF 测量](https://sound.media.mit.edu/resources/KEMAR.html)算出来的，作者是麻省理工学院媒体实验室的 Bill Gardner 和 Keith Martin（1994 年），注明作者即可不受限制地使用。用的是 `diffuse.zip` 里仰角 0°、方位 45° 和 110° 的数据，假人耳朵自己的尖峰已经抹平。测量数据本身不在仓库里。
 
-`native/spatial/neri_spatial_room.inc` 是 2 × 32 条 3 到 25 毫秒的短反射：什么时候到、到哪个音箱、有多大。它们是 2027 年 1 月 1 日算出来的：从随机数出发，逐步调整到两只耳朵合起来在每个音高上一样响、各自听到的又不一样。不对应任何真实房间。
+`native/spatial/neri_spatial_turn.inc` 是和它一起用的 98 个数：同样的声音从前方 30° 来和从侧后方 110° 来，1 到 16 kHz 的每个音高比两处的平均响多少、轻多少。它们是 2027 年 1 月 2 日从同一份 KEMAR 测量（`diffuse.zip`，仰角 0°）算出来的，抹平到三分之一个八度。
 
 ## 训练数据
 
