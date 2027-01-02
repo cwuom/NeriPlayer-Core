@@ -7,11 +7,11 @@ namespace neri::lyricalign {
 
 constexpr int kSampleRate = 16000;
 
-/** 把任意采样率的单声道音频边收边转成 16 kHz，分多少次送进来结果都一样 */
+/** 把任意采样率的单声道音频边收边转成另一个采样率，分多少次送进来结果都一样 */
 class Resampler {
 public:
     /** 采样率不在 8 kHz 到 768 kHz 之间时 valid() 为 false */
-    explicit Resampler(int sourceRate);
+    explicit Resampler(int sourceRate, int targetRate = kSampleRate);
 
     bool valid() const { return up_ > 0; }
 

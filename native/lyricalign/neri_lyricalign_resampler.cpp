@@ -54,18 +54,18 @@ float dot(const float* __restrict a, const float* __restrict b, int count) {
 
 } // namespace
 
-Resampler::Resampler(int sourceRate) {
-    if (sourceRate < kMinRate || sourceRate > kMaxRate) {
+Resampler::Resampler(int sourceRate, int targetRate) {
+    if (sourceRate < kMinRate || sourceRate > kMaxRate || targetRate < kMinRate || targetRate > kMaxRate) {
         return;
     }
-    const int divisor = std::gcd(sourceRate, kSampleRate);
-    up_ = kSampleRate / divisor;
+    const int divisor = std::gcd(sourceRate, targetRate);
+    up_ = targetRate / divisor;
     down_ = sourceRate / divisor;
     if (up_ == down_) {
         return;
     }
     phases_ = std::min(up_, kMaxPhases);
-    const double cutoff = kPassband * std::min(1.0, static_cast<double>(kSampleRate) / sourceRate);
+    const double cutoff = kPassband * std::min(1.0, static_cast<double>(targetRate) / sourceRate);
     constexpr int kStep = kLanes / 2;
     const int half = (static_cast<int>(std::ceil(kZeroCrossings / cutoff)) + kStep - 1) / kStep * kStep;
     taps_ = 2 * half;
