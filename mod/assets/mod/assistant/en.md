@@ -105,6 +105,7 @@ README.md         what it is for and what each file does
 | Only the host of the API in the header while pictures or streams come from another one | The hosts of covers and streams belong in `@permission network` as well |
 | Changing the result in `neri.on('player.track', …)` | Events only inform. Use `neri.hook` to change a result |
 | Polling `neri.player.current()` on a timer to follow the lyrics | Use `neri.on('lyrics.line')` and `neri.on('lyrics.word')`. The times are already worked out and it costs little power |
+| Guessing from a heartbeat in `neri.storage` whether the app was opened anew | Listen to `app.started`, which comes once for each start, or compare `neri.app.startedAt` at the top level. Idle scripts are closed, so a script that runs again does not mean the app was opened again |
 | Starting the next song in `neri.on('player.finished')` | Use `neri.hook('player.beforeNext')`, or `neri.hook('queue.ending')` to keep going when the queue ends. They ask ahead of time, so there is no gap between songs |
 | Writing back directly in `library.favorite` or `library.changed`, so that two sides keep triggering each other | Changes by the mod itself send these events too. Read first and write nothing if it is already the way you want it |
 | Passing songs of another platform to `neri.platform.add` | Turn them into songs of that platform with `neri.platform.match` first. One wrong song fails the whole call |

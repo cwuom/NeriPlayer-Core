@@ -10,7 +10,7 @@ declare namespace Neri {
     | 'player.track' | 'player.state' | 'player.finished' | 'player.completed' | 'queue.changed' | 'lyrics.line' | 'lyrics.word'
     | 'audio.analysis' | 'library.changed' | 'library.favorite' | 'download.finished' | 'settings.changed'
     | 'player.error' | 'player.seeked' | 'player.mode' | 'player.quality' | 'output.changed' | 'volume.changed' | 'timer.changed'
-    | 'network.changed' | 'power.changed' | 'app.visible' | 'app.theme'
+    | 'network.changed' | 'power.changed' | 'app.visible' | 'app.theme' | 'app.started'
     | 'playback.resolve' | 'lyrics.load' | 'search.results' | 'search.query' | 'player.beforePlay' | 'player.beforeNext'
     | 'queue.transform' | 'playlist.load' | 'recommend.results' | 'metadata.load' | 'cover.load' | 'download.before'
     | 'queue.ending' | 'player.recover' | 'playback.quality' | 'playback.limited' | 'history.record' | 'notification.text' | 'share.text' | 'download.tags'
@@ -1025,6 +1025,8 @@ declare namespace Neri {
     /** 应用的界面显示出来或收起来 */
     'app.visible': { visible: boolean }
     'app.theme': { dark: boolean }
+    /** 应用冷启动，每次只来一回。脚本闲下来关掉以后重新运行不算 */
+    'app.started': { startedAt: number }
   }
 
   /** 时刻都是歌曲里的位置，毫秒。没有在唱时 index 是 -1，text 是空的 */
@@ -1384,6 +1386,8 @@ declare namespace Neri {
     description?: string
     /** 内容离两边多远，8 到 64，默认 16。24 和应用的首页一样齐 */
     inset?: number
+    /** 不列在模组详情的“页面”一栏里。只给卡片、标签、弹窗或者别的页面用的那些页写上它，照样能打开 */
+    hidden?: boolean
     /** 打开、下拉刷新和重试时运行，最多一分钟 */
     load(params: P, page: Page<P>): PageContent | Promise<PageContent>
     /** 从别的页面回来时再载入一次 */
@@ -1642,7 +1646,12 @@ declare namespace Neri {
   interface Api {
     /** 应用支持的最高接口级别 */
     readonly api: number
-    readonly app: { readonly version: string; readonly language: string }
+    readonly app: {
+      readonly version: string
+      readonly language: string
+      /** 应用这次是什么时候启动的，和 Date.now() 一样的毫秒数。和存下来的不同，就是应用重新打开过。旧版应用里没有 */
+      readonly startedAt?: number
+    }
     readonly mod: { readonly id: string; readonly name: string; readonly version: string }
     /** 这个版本的应用有没有某项能力 */
     has(feature: Feature | (string & {})): boolean

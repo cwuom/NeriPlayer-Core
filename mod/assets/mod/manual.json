@@ -433,6 +433,11 @@
      "name": "app.theme",
      "more": "{{应用的界面换成深色或浅色时收到，先送来现在的。播放页一直是深色，不算在内。|Sent when the interface of the app turns dark or light, starting with the current state. The player page is always dark and does not count.}}",
      "code": "neri.on('app.theme', ({ dark }) => console.log(dark))"
+    },
+    {
+     "name": "app.started",
+     "more": "{{应用的进程重新启动以后收到，每次启动只来一回，等界面显示出来或者开始放歌时才送。从后台切回来不算，脚本闲下来关掉以后重新运行也不算。要在脚本最外层判断，就把 neri.app.startedAt 存起来，下次比一比。|Sent after the process of the app was started anew, once for each start, as soon as the app is on screen or playing. Coming back from the background does not count, and neither does a script that runs again after it was idle. To find out at the top of a script, store neri.app.startedAt and compare it next time.}}",
+     "code": "neri.on('app.started', ({ startedAt }) => console.log(new Date(startedAt).toISOString()))"
     }
    ]
   },
@@ -1238,6 +1243,11 @@
     {
      "name": "neri.app.language",
      "code": "console.log(neri.app.language.startsWith('zh') ? '你好' : 'Hello')"
+    },
+    {
+     "name": "neri.app.startedAt",
+     "code": "const before = await neri.storage.get('startedAt')\nif (before !== neri.app.startedAt) {\n  await neri.storage.set('startedAt', neri.app.startedAt)\n  console.log('{{应用重新打开过|The app was opened anew}}')\n}",
+     "run": true
     },
     {
      "name": "neri.mod.id",

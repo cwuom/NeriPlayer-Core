@@ -15,7 +15,7 @@
     'player.track', 'player.state', 'player.finished', 'player.completed', 'queue.changed', 'lyrics.line', 'lyrics.word',
     'audio.analysis', 'library.changed', 'library.favorite', 'download.finished', 'settings.changed',
     'player.error', 'player.seeked', 'player.mode', 'player.quality', 'output.changed', 'volume.changed', 'timer.changed',
-    'network.changed', 'power.changed', 'app.visible', 'app.theme',
+    'network.changed', 'power.changed', 'app.visible', 'app.theme', 'app.started',
   ]
   const HOOKS = [
     'playback.resolve', 'lyrics.load', 'search.results', 'search.query', 'player.beforePlay', 'player.beforeNext', 'queue.transform',
@@ -646,7 +646,7 @@
 
   const neri = {
     api: boot.hostApi,
-    app: { version: boot.appVersion, language: boot.language },
+    app: { version: boot.appVersion, language: boot.language, startedAt: boot.startedAt },
     mod: { ...boot.mod },
     has: (feature) => FEATURES.has(feature),
     on,

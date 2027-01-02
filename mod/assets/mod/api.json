@@ -164,6 +164,7 @@
     {"name": "neri.app", "zh": "应用信息", "en": "About the app"},
     {"name": "neri.app.version", "zh": "应用版本", "en": "App version"},
     {"name": "neri.app.language", "zh": "界面语言，例如 zh-CN", "en": "Interface language, for example en"},
+    {"name": "neri.app.startedAt", "zh": "应用这次启动的时刻，毫秒。和存下来的不同，就是应用重新打开过", "en": "When the app was started this time, in milliseconds. If it differs from the value you stored, the app was opened anew"},
     {"name": "neri.mod", "zh": "这个模组自己的信息", "en": "About this mod"},
     {"name": "neri.mod.id", "zh": "清单里的 @id", "en": "@id from the header"},
     {"name": "neri.mod.name", "zh": "清单里的 @name", "en": "@name from the header"},
@@ -1153,6 +1154,9 @@
     "Visibility": {"members": [
       {"name": "visible", "zh": "应用的界面是不是显示着", "en": "Whether the app is on screen"}
     ]},
+    "AppStart": {"members": [
+      {"name": "startedAt", "zh": "启动的时刻，毫秒，和 neri.app.startedAt 一样", "en": "When it started, in milliseconds, the same as neri.app.startedAt"}
+    ]},
     "Appearance": {"members": [
       {"name": "dark", "zh": "界面是不是深色", "en": "Whether the interface is dark"}
     ]},
@@ -1240,6 +1244,7 @@
       {"name": "icon", "insert": "'$0'", "zh": "24×24 的 SVG 路径，做成标签和列在模组详情里时用", "en": "SVG path on a 24×24 canvas, used for tabs and in the details of the mod"},
       {"name": "description", "insert": "'$0'", "zh": "一句话说明，显示在模组详情里", "en": "One sentence, shown in the details of the mod"},
       {"name": "inset", "values": ["24"], "zh": "内容离两边多远，8 到 64，默认 16。写 24 就和应用的首页一样齐", "en": "Space at both sides, 8 to 64, 16 by default. With 24 the page lines up like Home"},
+      {"name": "hidden", "values": ["true"], "zh": "写 true 时不列在模组详情里，适合只给卡片、标签或别的页面用的那一页。照样能打开", "en": "true leaves the page out of the details of the mod, for pages that only serve a card, a tab or another page. It can still be opened"},
       {"name": "load", "call": "(params, page)", "returns": "PageContent", "insert": "load: async (params, page) => {\n  $0\n  return []\n}", "zh": "打开、下拉刷新和重试时运行，返回要显示的内容", "en": "Runs when the page opens, on pull to refresh and on retry. Returns what to show"},
       {"name": "refreshOnShow", "values": ["true"], "zh": "写 true 时，从别的页面回来就再载入一次", "en": "true loads again whenever the user comes back to the page"}
     ]},
@@ -1416,7 +1421,8 @@
       {"name": "network.changed", "needs": "device.state", "input": "NetworkState", "zh": "换了网络或者断网", "en": "The network changed or was lost"},
       {"name": "power.changed", "needs": "device.state", "input": "PowerState", "zh": "插上或拔掉电源，开关省电模式", "en": "Power was connected or removed, or battery saver switched"},
       {"name": "app.visible", "needs": "device.state", "input": "Visibility", "zh": "应用的界面显示出来或收起来", "en": "The app came to the screen or left it"},
-      {"name": "app.theme", "needs": "device.state", "input": "Appearance", "zh": "界面换成深色或浅色", "en": "The interface turned dark or light"}
+      {"name": "app.theme", "needs": "device.state", "input": "Appearance", "zh": "界面换成深色或浅色", "en": "The interface turned dark or light"},
+      {"name": "app.started", "needs": "device.state", "input": "AppStart", "zh": "应用重新启动了，每次启动只来一回", "en": "The app was started anew. Sent once for each start"}
     ],
     "#hooks": [
       {"name": "playback.resolve", "needs": "playback.modify", "input": "ResolveInput", "returns": "Stream", "zh": "换一个播放地址", "en": "Give another stream address"},
@@ -1449,7 +1455,7 @@
     "#features": [
       {"name": "player.track"}, {"name": "player.state"}, {"name": "player.finished"}, {"name": "player.completed"}, {"name": "queue.changed"}, {"name": "lyrics.line"}, {"name": "lyrics.word"}, {"name": "audio.analysis"},
       {"name": "library.changed"}, {"name": "library.favorite"}, {"name": "download.finished"}, {"name": "settings.changed"}, {"name": "player.error"}, {"name": "player.seeked"}, {"name": "player.mode"},
-      {"name": "player.quality"}, {"name": "output.changed"}, {"name": "volume.changed"}, {"name": "timer.changed"}, {"name": "network.changed"}, {"name": "power.changed"}, {"name": "app.visible"}, {"name": "app.theme"},
+      {"name": "player.quality"}, {"name": "output.changed"}, {"name": "volume.changed"}, {"name": "timer.changed"}, {"name": "network.changed"}, {"name": "power.changed"}, {"name": "app.visible"}, {"name": "app.theme"}, {"name": "app.started"},
       {"name": "playback.resolve"}, {"name": "lyrics.load"}, {"name": "search.results"}, {"name": "search.query"}, {"name": "player.beforePlay"}, {"name": "player.beforeNext"}, {"name": "queue.transform"},
       {"name": "playlist.load"}, {"name": "recommend.results"}, {"name": "metadata.load"}, {"name": "cover.load"}, {"name": "download.before"}, {"name": "queue.ending"}, {"name": "player.recover"}, {"name": "playback.quality"},
       {"name": "history.record"}, {"name": "notification.text"}, {"name": "share.text"}, {"name": "download.tags"}, {"name": "source.search"}, {"name": "source.url"}, {"name": "source.lyric"}, {"name": "source.playlists"},

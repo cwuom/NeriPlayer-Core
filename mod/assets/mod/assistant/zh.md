@@ -105,6 +105,7 @@ README.md         做什么用、每个文件是做什么的
 | 只写了接口的主机，图片或播放地址在另一个主机 | 封面和播放地址的主机也要写进 `@permission network` |
 | `neri.on('player.track', …)` 里改播放结果 | 事件只是通知，要改结果用 `neri.hook` |
 | 用定时器反复读 `neri.player.current()` 来对歌词 | 用 `neri.on('lyrics.line')` 和 `neri.on('lyrics.word')`，时刻已经算好，也不费电 |
+| 用 `neri.storage` 里的心跳猜应用是不是重新打开过 | 订阅 `app.started`，每次启动只来一回；在脚本最外层就比一比 `neri.app.startedAt`。脚本闲下来会关掉，它重新运行不等于应用重新打开 |
 | `neri.on('player.finished')` 里放下一首 | 用 `neri.hook('player.beforeNext')`，队列放完接着放用 `neri.hook('queue.ending')`，提前问好，两首歌之间不会断开 |
 | `library.favorite` 或 `library.changed` 里直接写回去，两边来回触发 | 模组自己的改动也会送来事件。先读一遍，已经是想要的样子就不写 |
 | `neri.platform.add` 传别的平台的歌 | 先用 `neri.platform.match` 换成那个平台的歌，一首不对整个调用都失败 |
