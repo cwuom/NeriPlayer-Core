@@ -85,10 +85,8 @@ std::vector<Event> eventsOf(Sample which) {
     return out;
 }
 
-/** 渲染前先放轻，限幅器就不会动；最后再统一放到 kLoudness */
+/** 渲染前先放轻，限幅器就不会动；最后再统一放到 kListeningLoudness */
 constexpr double kQuiet = 0.1;
-/** LUFS，比一般的歌轻一些，戴着听不会吓一跳 */
-constexpr double kLoudness = -20.0;
 /** 摆位变到下一处要提前这么多秒，不然那一下的开头还留在原处 */
 constexpr double kEarly = 0.06;
 /** 接缝处用这么多帧淡着换 */
@@ -228,7 +226,7 @@ std::vector<float> sampleOf(Sample which, const Taste& taste, bool squeezed) {
         }
     }
     if (const auto loudness = integratedLoudness(out, kSampleRate)) {
-        const auto gain = static_cast<float>(std::pow(10.0, (kLoudness - *loudness) / 20.0));
+        const auto gain = static_cast<float>(std::pow(10.0, (kListeningLoudness - *loudness) / 20.0));
         for (float& value : out) {
             value *= gain;
         }

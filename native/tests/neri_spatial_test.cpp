@@ -2448,6 +2448,48 @@ bool testTakesOfEveryRateLineUp() {
     return true;
 }
 
+/** 用歌盲听时，同一段按每套调整各渲染一份：确实不一样，但一样长、一样响、对得上同一时刻，也不会放破 */
+bool testTastedExcerptsDifferOnlyInTaste() {
+    const Stereo in = add(middleVoice(48000 * 5, 48000.0), wideBacking(48000 * 5, 48000.0));
+    const auto sound = interleaved(in);
+    const int frames = static_cast<int>(in[0].size());
+    const auto map = mapOf(in, kHalfVoice);
+    Taste changed;
+    changed.low = 4.0f;
+    changed.room = 1.8f;
+    const auto both = makeTasted(map, sound.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed, Taste{}});
+    CHECK(both.has_value() && both->size() == 3);
+    for (const auto& one : *both) {
+        CHECK(one.size() == static_cast<size_t>(48000 * 4) * 2);
+        CHECK(std::fabs(*integratedLoudness(one, kTakeRate) - kListeningLoudness) < 0.05);
+    }
+    CHECK((*both)[0] == (*both)[2]);
+    double difference = 0.0;
+    double whole = 0.0;
+    for (size_t i = 0; i < (*both)[0].size(); ++i) {
+        difference += std::pow((*both)[0][i] - (*both)[1][i], 2.0);
+        whole += std::pow((*both)[0][i], 2.0);
+    }
+    CHECK(10.0 * std::log10(difference / whole) > -20.0);
+    // 大部分时间很轻、只有几下很响的，放到一样响会破，就都轻一些
+    auto peaky = sound;
+    for (size_t i = 0; i < peaky.size(); ++i) {
+        peaky[i] *= i / 2 % 48000 < 240 ? 1.0f : 0.02f;
+    }
+    const auto softer = makeTasted(map, peaky.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed});
+    CHECK(softer.has_value());
+    CHECK(std::fabs(*integratedLoudness((*softer)[0], kTakeRate) - *integratedLoudness((*softer)[1], kTakeRate)) < 0.05);
+    CHECK(*integratedLoudness((*softer)[0], kTakeRate) < kListeningLoudness);
+    for (const auto& one : *softer) {
+        CHECK(std::all_of(one.begin(), one.end(), [](float value) { return std::fabs(value) < 0.9f; }));
+    }
+    CHECK(!makeTasted(nullptr, sound.data(), frames, 48000, 0.0, 0.0, {Taste{}}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, 9.0, {Taste{}}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, -1.0, {Taste{}}));
+    CHECK(!makeTasted(map, std::vector<float>(sound.size()).data(), frames, 48000, 0.0, 0.0, {Taste{}}));
+    return true;
+}
+
 /** BS.1770 自己给的校准点：左右两边都是 −23 dBFS 的 997 Hz 正弦，就是 −23 LUFS；中间的静音不算进去 */
 bool testLoudnessFollowsTheStandard() {
     for (const int rate : {44100, 48000, 96000}) {
@@ -2928,6 +2970,7 @@ int main(int argc, char** argv) {
         {"samples are even and seamless", testSamplesAreEvenAndSeamless},
         {"each sample shows its topic", testEachSampleShowsItsTopic},
         {"samples are always placed", testSamplesAreAlwaysPlaced},
+        {"tasted excerpts differ only in taste", testTastedExcerptsDifferOnlyInTaste},
         {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},
         {"finds the farthest shift", testFindsTheFarthestShift},
