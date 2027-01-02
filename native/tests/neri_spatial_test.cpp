@@ -2,6 +2,7 @@
 #include "spatial/neri_spatial_coder.h"
 #include "spatial/neri_spatial_head.h"
 #include "spatial/neri_spatial_renderer.h"
+#include "spatial/neri_spatial_sample.h"
 #include "spatial/neri_spatial_takes.h"
 
 #include <algorithm>
@@ -2524,6 +2525,84 @@ bool testOwnRenderingIsAsLoudAsTheSong() {
     return true;
 }
 
+/** 两段一样长的声音差多少 dB，0 是和第一段一样响 */
+double differenceOf(const std::vector<float>& a, const std::vector<float>& b) {
+    double apart = 0.0;
+    double whole = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        apart += std::pow(static_cast<double>(a[i]) - b[i], 2.0);
+        whole += std::pow(static_cast<double>(a[i]), 2.0);
+    }
+    return 10.0 * std::log10(apart / whole);
+}
+
+/** 怎么设置都一样响、不破音，循环起来接得上 */
+bool testSamplesAreEvenAndSeamless() {
+    Taste strong;
+    strong.room = strong.open = strong.behind = strong.shape = 2.0f;
+    strong.head = 1.15f;
+    strong.ear = 1.25f;
+    strong.low = strong.high = 6.0f;
+    for (int which = 0; which < kSamples; ++which) {
+        for (const Taste& taste : {Taste{}, strong}) {
+            for (const bool squeezed : {false, true}) {
+                const auto sound = sampleOf(static_cast<Sample>(which), taste, squeezed);
+                CHECK(sound.size() == static_cast<size_t>(kSampleFrames) * 2);
+                CHECK(std::fabs(*integratedLoudness(sound, kSampleRate) + 20.0) < 0.1);
+                float peak = 0.0f;
+                float step = 0.0f;
+                for (size_t i = 0; i < sound.size(); ++i) {
+                    peak = std::max(peak, std::fabs(sound[i]));
+                    step = i < 2 ? step : std::max(step, std::fabs(sound[i] - sound[i - 2]));
+                }
+                CHECK(peak < 1.0f);
+                CHECK(std::fabs(sound[0] - sound[sound.size() - 2]) < step && std::fabs(sound[1] - sound[sound.size() - 1]) < step);
+                CHECK(!squeezed || (sound[2000] == sound[2001] && sound[90000] == sound[90001]));
+            }
+        }
+    }
+    CHECK(sampleOf(Sample::kTurning, strong, false) == sampleOf(Sample::kTurning, strong, false));
+    return true;
+}
+
+/** 每道题都要听得出差别：换了要考的那一项，声音就明显不一样 */
+bool testEachSampleShowsItsTopic() {
+    struct Topic {
+        Sample which;
+        float Taste::*part;
+        float less, more;
+        double least;
+    };
+    for (const Topic& topic : {
+             Topic{Sample::kSpread, &Taste::room, 0.2f, 1.8f, -12.0},
+             {Sample::kSpread, &Taste::open, 0.2f, 1.8f, -7.0},
+             {Sample::kSpread, &Taste::behind, 0.2f, 1.8f, -18.0},
+             {Sample::kKnocks, &Taste::head, 0.88f, 1.12f, -19.0},
+             {Sample::kShakers, &Taste::ear, 0.87f, 1.15f, -20.0},
+             {Sample::kShakers, &Taste::shape, 0.2f, 1.8f, -17.0},
+             {Sample::kTurning, &Taste::head, 0.88f, 1.12f, -22.0},
+             {Sample::kTurning, &Taste::shape, 0.2f, 1.8f, -22.0},
+             {Sample::kBeat, &Taste::low, -3.0f, 3.0f, -14.0},
+             {Sample::kBeat, &Taste::high, -3.0f, 3.0f, -16.0},
+         }) {
+        Taste less;
+        Taste more;
+        less.*topic.part = topic.less;
+        more.*topic.part = topic.more;
+        CHECK(differenceOf(sampleOf(topic.which, less, false), sampleOf(topic.which, more, false)) > topic.least);
+    }
+    return true;
+}
+
+/** 选了原样铺开、关了校准的人，听到的也是拆开摆的 */
+bool testSamplesAreAlwaysPlaced() {
+    Taste plain;
+    plain.way = Taste::Way::kPlain;
+    plain.calibrate = false;
+    CHECK(sampleOf(Sample::kSpread, plain, false) == sampleOf(Sample::kSpread, Taste{}, false));
+    return true;
+}
+
 /** 自动抬人声时，2.5 kHz 以上只抬一半，不然高音刺耳；压的时候一样多，自己调的也不打折 */
 bool testLiftStaysCalm() {
     CHECK(calmAt(1000.0, 3.0f) == 0.0f);
@@ -2846,6 +2925,9 @@ int main(int argc, char** argv) {
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
         {"loudness follows the standard", testLoudnessFollowsTheStandard},
         {"takes are written as wav", testTakesAreWrittenAsWav},
+        {"samples are even and seamless", testSamplesAreEvenAndSeamless},
+        {"each sample shows its topic", testEachSampleShowsItsTopic},
+        {"samples are always placed", testSamplesAreAlwaysPlaced},
         {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},
         {"finds the farthest shift", testFindsTheFarthestShift},
