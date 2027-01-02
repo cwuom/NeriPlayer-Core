@@ -94,7 +94,7 @@ float between(float value, float least, float most, float otherwise) { return st
 } // namespace
 
 bool Taste::operator==(const Taste& other) const {
-    const auto all = [](const Taste& it) { return std::tie(it.way, it.calibrate, it.voice, it.drums, it.bass, it.others, it.low, it.high, it.centre, it.behind, it.drumsBehind, it.open, it.tone, it.balance, it.room, it.head); };
+    const auto all = [](const Taste& it) { return std::tie(it.way, it.calibrate, it.voice, it.drums, it.bass, it.others, it.low, it.high, it.centre, it.behind, it.drumsBehind, it.open, it.tone, it.balance, it.room, it.head, it.ear, it.shape); };
     return all(*this) == all(other);
 }
 
@@ -111,6 +111,8 @@ Taste Taste::sane() const {
     out.tone = between(tone, 0.0f, 1.0f, usual.tone);
     out.room = between(room, 0.0f, 2.0f, usual.room);
     out.head = between(head, 1.0f - kHeadApart, 1.0f + kHeadApart, usual.head);
+    out.ear = between(ear, 1.0f / kEarMost, kEarMost, usual.ear);
+    out.shape = between(shape, 0.0f, 2.0f, usual.shape);
     return out;
 }
 
@@ -327,7 +329,7 @@ void SpatialRenderer::prepareHead() {
             const double hz = static_cast<double>(bin) * sampleRate_ / size_;
             const ToEars ears = toEars(static_cast<Speaker>(speaker), hz, taste_.head);
             // 补音色的时候不算这一份，不然刚加上又被补平了
-            const float turned = turnedTone(static_cast<Speaker>(speaker), hz);
+            const float turned = turnedTone(static_cast<Speaker>(speaker), hz, {taste_.ear, taste_.shape});
             head_[speaker][0].re[bin] = turned * ears.close.real();
             head_[speaker][0].im[bin] = turned * ears.close.imag();
             head_[speaker][1].re[bin] = turned * ears.far.real();
@@ -341,7 +343,7 @@ void SpatialRenderer::season(const Taste& taste) {
     if (next == taste_) {
         return;
     }
-    const bool refit = direct_ && valid_ && next.head != taste_.head;
+    const bool refit = direct_ && valid_ && (next.head != taste_.head || next.ear != taste_.ear || next.shape != taste_.shape);
     taste_ = next;
     if (refit) {
         prepareHead();

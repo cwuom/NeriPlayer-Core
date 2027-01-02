@@ -97,6 +97,10 @@ struct Taste {
     /** 自己渲染时的头有多大，越大两侧的声音越靠外：1 是普通大小，差不出 kHeadApart。也是交给系统时用不上 */
     float head = 1.0f;
     static constexpr float kHeadApart = 0.15f;
+    /** 自己渲染时的耳朵有多大、前后的音色差得有多明显，见 EarShape。耳朵差不出 kEarMost 倍 */
+    float ear = 1.0f;
+    float shape = 1.0f;
+    static constexpr float kEarMost = 1.25f;
 
     bool operator==(const Taste& other) const;
     /** 超出范围或者不是数的换成能用的 */
