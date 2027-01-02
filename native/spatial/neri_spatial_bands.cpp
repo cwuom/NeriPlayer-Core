@@ -96,12 +96,26 @@ bool plausible(const Ear& ear) {
 
 } // namespace
 
+float MeasuredEars::tunedAt(double hz) const {
+    const auto between = [hz](double start, double end) { return static_cast<float>(std::clamp(std::log(hz / start) / std::log(end / start), 0.0, 1.0)); };
+    const float high = between(4800.0, 6500.0);
+    return presence * between(1500.0, 2200.0) * (1.0f - high) + treble * high;
+}
+
 std::optional<MeasuredEars> measuredEars(const float* values, size_t count) {
     constexpr double kLatest = 1500.0;
-    if (values == nullptr || count != static_cast<size_t>(kFineBands) * kMeasuredParts) {
+    constexpr size_t kMeasured = static_cast<size_t>(kFineBands) * kMeasuredParts;
+    if (values == nullptr || (count != kMeasured && count != kMeasured + kTunedParts)) {
         return std::nullopt;
     }
     MeasuredEars out{earTable(), 0.0};
+    if (count > kMeasured) {
+        out.presence = values[kMeasured];
+        out.treble = values[kMeasured + 1];
+        if (!(std::fabs(out.presence) <= kMostTuned && std::fabs(out.treble) <= kMostTuned)) {
+            return std::nullopt;
+        }
+    }
     int first = 0;
     while (first < kFineBands && values[static_cast<size_t>(first) * kMeasuredParts] == 0.0f) {
         ++first;

@@ -395,6 +395,7 @@ void SpatialRenderer::prepareTone() {
     const auto& ears = direct_ ? ownEarTable() : measured_ ? measured_->bands : earTable();
     // 量得准的地方才按量出来的补，交界处慢慢过渡
     const auto known = [&](double hz) { return measured_ ? risingBetween(hz, measured_->from, measured_->from * 1.4) : 1.0f; };
+    const auto tuned = [&](double hz) { return measured_ ? gainOf(taste_.tone * measured_->tunedAt(hz)) : 1.0f; };
     std::array<float, kGroups> middle{};
     std::array<float, kGroups> front{};
     std::array<float, kGroups> plain{};
@@ -442,7 +443,7 @@ void SpatialRenderer::prepareTone() {
         const auto backTo = [&](float power) { return std::clamp(std::sqrt(count / std::max(power, 1e-6f)), 1.0f / limit, most[group]); };
         const float whole = backTo(wholes);
         // 不补音色时，各处之间的比例还是要对，只去掉共同的那一份
-        flat[group] = std::pow(whole, taste_.tone * sure - 1.0f);
+        flat[group] = std::pow(whole, taste_.tone * sure - 1.0f) * tuned(groupCentre(group));
         plain[group] = whole * flat[group];
         const auto toneFor = [&](Place place, float power) { return sound(place).part > 0.0f ? flat[group] * backTo(power) : plain[group]; };
         front[group] = toneFor(kFront, fronts);

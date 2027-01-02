@@ -54,10 +54,18 @@ const std::array<Ear, kFineBands>& earTable();
 struct MeasuredEars {
     std::array<Ear, kFineBands> bands;
     double from;
+    /** 校准以后又凭耳朵调的：2 到 5 kHz 和更高的那一段各亮多少 dB。补音色时会把起伏拉平，所以单独记，不混进 bands */
+    float presence = 0.0f;
+    float treble = 0.0f;
+    /** 这个频率要亮多少 dB */
+    float tunedAt(double hz) const;
 };
 /** 每段依次是 centre、front、side、frontPair、sidePair、centreFrontRe、sameRe、acrossRe；没量到的低频全是 0 */
 constexpr int kMeasuredParts = 8;
-/** values 一共 kFineBands * kMeasuredParts 个；数量不对、有坏值，或者 1.5 kHz 以上有没量到的，返回空 */
+/** 凭耳朵调过的，末尾再多 presence 和 treble 两个，各自不超过正负 kMostTuned */
+constexpr int kTunedParts = 2;
+constexpr float kMostTuned = 6.0f;
+/** values 一共 kFineBands * kMeasuredParts 个，后面可以再跟 kTunedParts 个；数量不对、有坏值，或者 1.5 kHz 以上有没量到的，返回空 */
 std::optional<MeasuredEars> measuredEars(const float* values, size_t count);
 
 /** 音色最多补多少 dB，超出的不硬补 */
