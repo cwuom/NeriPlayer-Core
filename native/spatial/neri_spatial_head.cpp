@@ -1,11 +1,8 @@
 #include "spatial/neri_spatial_head.h"
 
-#include "vocalsep/neri_vocalsep_fft.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 
 namespace neri::spatial {
 
@@ -50,12 +47,6 @@ std::array<float, 2> levelsAt(Speaker speaker, double hz) {
  */
 constexpr double kTimedBelow = 1200.0;
 
-/** 调头的大小时放的声音：从多少赫兹到多少赫兹、每秒几下、多响（有效值），比歌轻一些 */
-constexpr double kBesideFrom = 200.0;
-constexpr double kBesideTo = 1400.0;
-constexpr double kPuffsPerSecond = 3.0;
-constexpr double kBesideLevel = 0.05;
-
 /** 频段里均匀取这么多处求平均 */
 constexpr int kPoints = 16;
 
@@ -97,13 +88,19 @@ ToEars toEars(Speaker speaker, double hz, double size) {
     return {at(0), at(1)};
 }
 
-float turnedTone(Speaker speaker, double hz) {
-    const double at = std::clamp(std::log2(std::max(hz, 1.0) / kTurnedFrom) * kTurnedPerOctave, 0.0, static_cast<double>(kTurnedPoints - 1));
-    const int low = std::min(static_cast<int>(at), kTurnedPoints - 2);
-    const auto part = static_cast<float>(at - low);
-    const auto& curve = kTurned[speaker];
-    const auto from = static_cast<size_t>(low);
-    return std::pow(10.0f, (curve[from] + (curve[from + 1] - curve[from]) * part) / 20.0f);
+float turnedTone(Speaker speaker, double hz, const EarShape& shape) {
+    const double at = std::clamp(std::log2(std::max(hz * shape.size, 1.0) / kTurnedFrom) * kTurnedPerOctave, 0.0, static_cast<double>(kTurnedPoints - 1));
+    const auto low = static_cast<size_t>(std::min(static_cast<int>(at), kTurnedPoints - 2));
+    const double part = at - static_cast<double>(low);
+    std::array<double, kSpeakers> powers{};
+    double whole = 0.0;
+    for (size_t one = 0; one < powers.size(); ++one) {
+        const auto& curve = kTurned[one];
+        powers[one] = std::pow(10.0, shape.depth * (curve[low] + (curve[low + 1] - curve[low]) * part) / 10.0);
+        whole += powers[one] / static_cast<double>(powers.size());
+    }
+    // 加深以后，轻的那处少掉的和响的那处多出来的不再相等，要一起收回来
+    return static_cast<float>(std::sqrt(powers[speaker] / whole));
 }
 
 std::array<Ear, kFineBands> ownEarTable(double size) {
@@ -112,61 +109,6 @@ std::array<Ear, kFineBands> ownEarTable(double size) {
         all[static_cast<size_t>(band)] = earOf(band, size);
     }
     return all;
-}
-
-std::vector<float> besideEar(double size, int frames, int sampleRate) {
-    vocalsep::RealFft fft(frames);
-    if (!fft.valid() || sampleRate <= 0) {
-        return {};
-    }
-    const auto count = static_cast<size_t>(frames);
-    std::vector<float> wave(count);
-    uint32_t random = 1;
-    for (float& value : wave) {
-        random = random * 1664525u + 1013904223u;
-        value = static_cast<float>(random) / 2147483648.0f - 1.0f;
-    }
-    std::vector<float> re(count / 2 + 1);
-    std::vector<float> im(count / 2 + 1);
-    // 先定下音色再一起一伏，起伏也要跟着早晚
-    fft.forward(wave.data(), re.data(), im.data());
-    for (size_t bin = 0; bin < re.size(); ++bin) {
-        const double hz = static_cast<double>(bin) * sampleRate / frames;
-        const auto loud = static_cast<float>(hz > kBesideFrom && hz < kBesideTo ? 1.0 / std::sqrt(hz) : 0.0);
-        re[bin] *= loud;
-        im[bin] *= loud;
-    }
-    fft.inverse(re.data(), im.data(), wave.data());
-    const int puffs = std::max(1, static_cast<int>(std::lround(kPuffsPerSecond * frames / sampleRate)));
-    for (size_t i = 0; i < count; ++i) {
-        const double swell = std::sin(kPi * puffs * static_cast<double>(i) / frames);
-        wave[i] *= static_cast<float>(swell * swell);
-    }
-    fft.forward(wave.data(), re.data(), im.data());
-    std::array<std::vector<float>, 2> ears;
-    for (size_t ear = 0; ear < ears.size(); ++ear) {
-        std::vector<float> earRe(re.size());
-        std::vector<float> earIm(re.size());
-        for (size_t bin = 0; bin < re.size(); ++bin) {
-            const ToEars both = toEars(kAroundSpeaker, static_cast<double>(bin) * sampleRate / frames, size);
-            const std::complex<float> out = std::complex<float>(re[bin], im[bin]) * (ear == 0 ? both.close : both.far);
-            earRe[bin] = out.real();
-            earIm[bin] = out.imag();
-        }
-        ears[ear].resize(count);
-        fft.inverse(earRe.data(), earIm.data(), ears[ear].data());
-    }
-    std::vector<float> out(count * 2);
-    double power = 0.0;
-    for (size_t i = 0; i < out.size(); ++i) {
-        out[i] = ears[i % 2][i / 2];
-        power += out[i] * out[i];
-    }
-    const auto gain = static_cast<float>(kBesideLevel / std::sqrt(power / static_cast<double>(out.size()) + 1e-12));
-    for (float& value : out) {
-        value *= gain;
-    }
-    return out;
 }
 
 } // namespace neri::spatial

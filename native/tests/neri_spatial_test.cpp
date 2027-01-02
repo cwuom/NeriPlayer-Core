@@ -660,8 +660,8 @@ bool testHeadSizeMovesOnlyTheSides() {
     return true;
 }
 
-/** 放到一半改头的大小：从下一段起就和一开始就这么大的一样，中间没有爆音 */
-bool testHeadSizeCanChangeWhilePlaying() {
+/** 放到一半改头和耳朵的大小：从下一段起就和一开始就这么大的一样，中间没有爆音 */
+bool testHeadAndEarsCanChangeWhilePlaying() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 4);
     const Stereo in = wideBacking(frames, rate);
@@ -669,6 +669,8 @@ bool testHeadSizeCanChangeWhilePlaying() {
     const auto map = decode(onlyPlaces(sceneOf(*song, evenShares(*song, kOnlyOther))));
     Taste wide;
     wide.head = 1.15f;
+    wide.ear = 1.25f;
+    wide.shape = 1.6f;
     SpatialRenderer first(map, rate, 1024);
     first.season(wide);
     const auto always = renderAll(first, in);
@@ -710,26 +712,50 @@ bool testHeadSizeCanChangeWhilePlaying() {
     return true;
 }
 
-/** 调头的大小时放的声音：从两只耳朵同时听到，到左耳早得越来越多；一样响，接起来没有缝 */
-bool testBesideEarMovesOutwards() {
-    for (const double size : {0.0, 0.5, 1.0, 1.6}) {
-        const auto loop = besideEar(size, 65536, 48000);
-        CHECK(loop.size() == 65536 * 2);
-        // 环绕音箱到两只耳朵差 0.6 毫秒，越往高频收得越多，这一段平均约九成
-        CHECK(std::fabs(laterOnTheRight(loop, 48000.0, 0) - 0.545 * size) < 0.03);
-        double left = 0.0;
-        double right = 0.0;
-        float jump = 0.0f;
-        for (size_t i = 0; i < loop.size(); i += 2) {
-            left += loop[i] * loop[i];
-            right += loop[i + 1] * loop[i + 1];
-            jump = std::max(jump, i > 0 ? std::fabs(loop[i] - loop[i - 2]) : 0.0f);
+/** 耳朵的大小和前后音色的深浅：只动四周的声音，人声不变，整首也不会变响变轻 */
+bool testEarShapeColoursOnlyTheSides() {
+    const double rate = 48000.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    const auto play = [&](const Stereo& in, const Mix& mix, float ear, float shape) {
+        const auto song = listen(in, rate);
+        SpatialRenderer renderer(decode(onlyPlaces(sceneOf(*song, evenShares(*song, mix)))), rate, 1024);
+        Taste taste;
+        taste.room = 0.0f;
+        taste.behind = 2.0f;
+        taste.ear = ear;
+        taste.shape = shape;
+        renderer.season(taste);
+        return renderAll(renderer, in);
+    };
+    const Stereo backing = wideBacking(frames, rate);
+    const auto usual = play(backing, kOnlyOther, 1.0f, 1.0f);
+    const auto loud = *integratedLoudness(usual, 48000);
+    const auto even = atTheEars(play(backing, kOnlyOther, 1.0f, 0.0f), rate, Room::kOwn);
+    for (const EarShape& one : {EarShape{0.8, 1.0}, EarShape{1.25, 1.0}, EarShape{1.0, 0.0}, EarShape{1.0, 2.0}}) {
+        const auto out = play(backing, kOnlyOther, static_cast<float>(one.size), static_cast<float>(one.depth));
+        CHECK(std::fabs(*integratedLoudness(out, 48000) - loud) < 0.5);
+        // 和前后一个音色的比，起伏落在这副耳朵该在的地方：处在前后两处该有的之间，并且偏身后那一处
+        const auto heard = atTheEars(out, rate, Room::kOwn);
+        for (int group = 0; group < kGroups - 1; ++group) {
+            const double change = 10.0 * std::log10(heard[group] / even[group]);
+            const auto turned = [&](Speaker speaker) { return 20.0 * std::log10(turnedTone(speaker, groupCentre(group), one)); };
+            CHECK(change > std::min(turned(kFrontSpeaker), turned(kAroundSpeaker)) - 1.25);
+            CHECK(change < std::max(turned(kFrontSpeaker), turned(kAroundSpeaker)) + 1.25);
+            CHECK(std::fabs(turned(kAroundSpeaker)) < 1.5 || change * turned(kAroundSpeaker) > 0.0);
         }
-        CHECK(left > 1.3 * right);
-        CHECK(std::fabs(std::sqrt((left + right) / static_cast<double>(loop.size())) - 0.05) < 1e-4);
-        CHECK(std::fabs(loop[0] - loop[loop.size() - 2]) <= jump);
     }
-    CHECK(besideEar(1.0, 1000, 48000).empty() && besideEar(1.0, 4096, 0).empty());
+    const Stereo voice = middleVoice(frames, rate);
+    const auto before = play(voice, kOnlyVoice, 1.0f, 1.0f);
+    const auto after = play(voice, kOnlyVoice, 1.25f, 2.0f);
+    for (size_t i = 0; i < before.size(); ++i) {
+        CHECK(std::fabs(before[i] - after[i]) < 1e-5f);
+    }
+    Taste wild;
+    wild.ear = 9.0f;
+    wild.shape = -3.0f;
+    CHECK(wild.sane().ear == 1.25f && wild.sane().shape == 0.0f);
+    wild.ear = wild.shape = NAN;
+    CHECK(wild.sane().ear == 1.0f && wild.sane().shape == 1.0f);
     return true;
 }
 
@@ -804,6 +830,17 @@ bool testDirectionsSoundDifferentButEven() {
     }
     CHECK(turnedTone(kFrontSpeaker, 8000.0) < 0.75f);
     CHECK(turnedTone(kAroundSpeaker, 4000.0) < 0.75f);
+    // 别人的耳朵：还是前后加起来不变，大耳朵的起伏落得低一些，越深差得越多
+    for (double hz = 20.0; hz < 24000.0; hz *= 1.05) {
+        for (const EarShape& shape : {EarShape{0.8, 1.0}, EarShape{1.25, 1.0}, EarShape{1.0, 2.0}, EarShape{1.0, 0.0}}) {
+            const float front = turnedTone(kFrontSpeaker, hz, shape);
+            const float around = turnedTone(kAroundSpeaker, hz, shape);
+            CHECK(std::fabs((front * front + around * around) / 2.0f - 1.0f) < 1e-5f);
+            CHECK(shape.depth != 0.0 || front == 1.0f);
+            CHECK(shape.depth != 1.0 || front == turnedTone(kFrontSpeaker, hz * shape.size));
+        }
+    }
+    CHECK(turnedTone(kAroundSpeaker, 4000.0, {1.0, 2.0}) < 0.75f * turnedTone(kAroundSpeaker, 4000.0));
     return true;
 }
 
@@ -2689,6 +2726,7 @@ bool testRenderingDoesNotAllocate() {
         taste.behind = static_cast<float>(at % 3);
         taste.voice = static_cast<float>(at % 5);
         taste.head = 0.9f + 0.1f * static_cast<float>(at % 3);
+        taste.ear = 0.9f + 0.1f * static_cast<float>(at % 3);
         renderer.season(taste);
     }
     renderer.start(1.0);
@@ -2801,8 +2839,8 @@ int main(int argc, char** argv) {
         {"limiter stays steady in loud songs", testLimiterStaysSteadyInLoudSongs},
         {"own rendering is as loud as the song", testOwnRenderingIsAsLoudAsTheSong},
         {"head size moves only the sides", testHeadSizeMovesOnlyTheSides},
-        {"head size can change while playing", testHeadSizeCanChangeWhilePlaying},
-        {"beside the ear moves outwards", testBesideEarMovesOutwards},
+        {"head and ears can change while playing", testHeadAndEarsCanChangeWhilePlaying},
+        {"ear shape colours only the sides", testEarShapeColoursOnlyTheSides},
         {"takes differ only in place and room", testTakesDifferOnlyInPlaceAndRoom},
         {"quiet takes are equally loud", testQuietTakesAreEquallyLoud},
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
