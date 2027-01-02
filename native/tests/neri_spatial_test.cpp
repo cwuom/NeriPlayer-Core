@@ -1226,6 +1226,43 @@ bool testPlainSpreadKeepsTheRecording() {
     return true;
 }
 
+/** 放着的时候把房间感关掉，安静下来以后再打开，不能冒出关掉以前的声音 */
+bool testAClosedRoomKeepsNothing() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 6);
+    Stereo in = add(middleVoice(frames, rate), wideBacking(frames, rate));
+    for (auto& side : in) {
+        std::fill(side.begin() + static_cast<std::ptrdiff_t>(frames / 2), side.end(), 0.0f);
+    }
+    SpatialRenderer renderer(rate, 1024, Room::kOwn);
+    const auto setRoom = [&](float amount) {
+        Taste taste;
+        taste.room = amount;
+        renderer.season(taste);
+    };
+    setRoom(2.0f);
+    renderer.start(0.0);
+    std::vector<float> out(frames * 2);
+    size_t got = 0;
+    size_t reopened = 0;
+    for (size_t at = 0; at < frames;) {
+        if (at >= frames / 3 && reopened == 0) {
+            setRoom(0.0f);
+        }
+        if (at >= frames * 3 / 4 && reopened == 0) {
+            setRoom(2.0f);
+            reopened = got;
+        }
+        at += static_cast<size_t>(renderer.push(&in[0][at], &in[1][at], static_cast<int>(std::min<size_t>(1024, frames - at))));
+        got += static_cast<size_t>(renderer.pull(&out[got * 2], renderer.available()));
+    }
+    CHECK(reopened > frames / 2 && got > reopened + static_cast<size_t>(rate / 2));
+    for (size_t i = reopened * 2; i < got * 2; ++i) {
+        CHECK(std::fabs(out[i]) < 1e-6f);
+    }
+    return true;
+}
+
 /** 自己渲染时每种声音都带一点房间感，不然听着在脑袋里：两只耳朵听到的不一样，比直达声小得多，能调能关 */
 bool testEverySoundHasABitOfRoom() {
     const double rate = 44100.0;
@@ -1962,6 +1999,7 @@ int main(int argc, char** argv) {
         {"every place is as loud as before", testEveryPlaceIsAsLoudAsBefore},
         {"narrow backing gets more room", testNarrowBackingGetsMoreRoom},
         {"every sound has a bit of room", testEverySoundHasABitOfRoom},
+        {"a closed room keeps nothing", testAClosedRoomKeepsNothing},
         {"mixed sounds do not cancel", testMixedSoundsDoNotCancel},
         {"room can be left to the system", testRoomCanBeLeftToTheSystem},
         {"nothing is lost when the output waits", testNothingIsLostWhenTheOutputWaits},

@@ -521,10 +521,7 @@ void SpatialRenderer::start(double songSeconds) {
     for (auto& channel : mixed_) {
         std::fill(channel.begin(), channel.end(), 0.0f);
     }
-    for (auto& side : send_) {
-        std::fill(side.begin(), side.end(), 0.0f);
-    }
-    reflections_.reset();
+    quietRoom();
     ready_ = 0;
     queued_ = 0;
     queueStart_ = 0;
@@ -799,7 +796,7 @@ void SpatialRenderer::spreadToEars() {
 
 void SpatialRenderer::reflect() {
     if (taste_.room <= 0.0f) {
-        reflections_.reset();
+        quietRoom();
         return;
     }
     const auto bins = re_[0].size();
@@ -821,6 +818,14 @@ void SpatialRenderer::reflect() {
         outIm_[bin] = send * (balance_[0] * im_[0][bin] + balance_[1] * im_[1][bin]);
     }
     sendToRoom(SpatialRoom::kRest, kGain);
+}
+
+void SpatialRenderer::quietRoom() {
+    // 送去反射的声音前后几窗重叠，不清掉的话，再打开时会冒出关掉以前的声音
+    for (auto& send : send_) {
+        std::fill(send.begin(), send.end(), 0.0f);
+    }
+    reflections_.reset();
 }
 
 void SpatialRenderer::sendToRoom(SpatialRoom::Source source, float gain) {

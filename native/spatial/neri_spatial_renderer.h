@@ -202,6 +202,7 @@ private:
     void spread();
     void spreadToEars();
     void reflect();
+    void quietRoom();
     /** outRe_ 和 outIm_ 里的送去反射 */
     void sendToRoom(SpatialRoom::Source source, float gain);
     void transform(std::vector<float>& to, int at, float gain);
