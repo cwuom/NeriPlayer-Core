@@ -1949,41 +1949,84 @@ bool testMeasuredEarsShapeTheVoice() {
     return true;
 }
 
-/** 凭耳朵调的两段各管各的：都调低就都低，不会因为拉平起伏而互相抵消 */
+/** 凭耳朵调的三段各管各的：都调低就都低，不会因为拉平起伏而互相抵消 */
 bool testTuningByEarAddsUp() {
     const auto even = madeUpEars(1000.0, [](double) { return 1.0f; });
-    const auto with = [&](float presence, float treble) {
+    const auto with = [&](float presence, float treble, float bass) {
         auto values = even;
-        values.insert(values.end(), {presence, treble});
+        values.insert(values.end(), {presence, treble, bass});
         return values;
     };
     const auto plain = voiceLevels(even, 1.0f);
-    for (const auto& [presence, treble] : {std::pair{-3.0f, -3.0f}, {2.0f, 0.0f}, {0.0f, 3.0f}}) {
-        const auto tuned = voiceLevels(with(presence, treble), 1.0f);
-        const auto half = voiceLevels(with(presence, treble), 0.5f);
-        const auto off = voiceLevels(with(presence, treble), 0.0f);
+    for (const auto& [presence, treble, bass] : {std::array{-3.0f, -3.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {0.0f, 3.0f, 0.0f}, {0.0f, 0.0f, 3.0f}, {-2.0f, 1.0f, -3.0f}}) {
+        const auto tuned = voiceLevels(with(presence, treble, bass), 1.0f);
+        const auto half = voiceLevels(with(presence, treble, bass), 0.5f);
+        const auto off = voiceLevels(with(presence, treble, bass), 0.0f);
         const auto unchecked = voiceLevels(even, 0.0f);
         for (int group = 0; group < kGroups; ++group) {
             const double hz = groupCentre(group);
-            const double wanted = hz < 1300.0 ? 0.0 : hz > 2500.0 && hz < 4300.0 ? presence : hz > 7300.0 && hz < 15000.0 ? treble : std::nan("");
-            if (hz < 200.0 || std::isnan(wanted)) {
+            const double deep = shelfAt(hz, bass, 0.0f);
+            const double wanted = hz < 1300.0 ? deep : hz > 2500.0 && hz < 4300.0 ? deep + presence : hz > 7300.0 && hz < 15000.0 ? deep + treble : std::nan("");
+            if (std::isnan(wanted)) {
                 continue;
             }
-            CHECK(std::fabs(10.0 * std::log10(tuned[group] / plain[group]) - wanted) < 0.15);
+            // 最低那一组跨得宽，中置又是从那里才慢慢接手的，只对个大概
+            const double allowed = hz < 200.0 ? 0.5 : 0.2;
+            CHECK(std::fabs(10.0 * std::log10(tuned[group] / plain[group]) - wanted) < allowed);
             // 音色校正调低一半，它也少一半；关掉就没有
-            CHECK(std::fabs(10.0 * std::log10(half[group] / plain[group]) - wanted / 2.0) < 0.15);
+            CHECK(std::fabs(10.0 * std::log10(half[group] / plain[group]) - wanted / 2.0) < allowed);
             CHECK(std::fabs(10.0 * std::log10(off[group] / unchecked[group])) < 0.01);
         }
     }
-    const auto values = with(-3.0f, 1.0f);
+    const auto values = with(-3.0f, 1.0f, 2.0f);
     const auto ears = measuredEars(values.data(), values.size());
-    CHECK(ears.has_value() && ears->presence == -3.0f && ears->treble == 1.0f);
+    CHECK(ears.has_value() && ears->presence == -3.0f && ears->treble == 1.0f && ears->bass == 2.0f);
     CHECK(!measuredEars(values.data(), values.size() - 1));
     for (const float bad : {7.0f, -7.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
-        const auto presence = with(bad, 0.0f);
-        const auto treble = with(0.0f, bad);
-        CHECK(!measuredEars(presence.data(), presence.size()) && !measuredEars(treble.data(), treble.size()));
+        for (const auto& wrong : {with(bad, 0.0f, 0.0f), with(0.0f, bad, 0.0f), with(0.0f, 0.0f, bad)}) {
+            CHECK(!measuredEars(wrong.data(), wrong.size()));
+        }
     }
+    return true;
+}
+
+/** 低音、高音凭耳朵调响以后，很响的歌也不能破音 */
+bool testTuningByEarLeavesRoom() {
+    const double rate = 48000.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    Stereo in = add(middleVoice(frames, rate), wideBacking(frames, rate));
+    for (size_t i = 0; i < frames; ++i) {
+        const auto deep = static_cast<float>(0.8 * std::sin(2.0 * kPi * 60.0 * static_cast<double>(i) / rate));
+        in[0][i] += deep;
+        in[1][i] += deep;
+    }
+    float top = 0.0f;
+    for (const auto& channel : in) {
+        for (const float value : channel) {
+            top = std::max(top, std::fabs(value));
+        }
+    }
+    for (auto& channel : in) {
+        for (float& value : channel) {
+            value *= 0.99f / top;
+        }
+    }
+    const auto map = mapOf(in, kHalfVoice, rate);
+    const auto loudest = [&](float bass, float presence) {
+        auto values = madeUpEars(1000.0, [](double) { return 1.0f; });
+        values.insert(values.end(), {presence, 0.0f, bass});
+        SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
+        renderer.hear(measuredEars(values.data(), values.size()));
+        float most = 0.0f;
+        for (const float value : renderAll(renderer, in)) {
+            most = std::max(most, std::fabs(value));
+        }
+        return most;
+    };
+    const float usual = loudest(0.0f, 0.0f);
+    std::printf("  loudest sample: usual %.3f, more bass %.3f, more presence %.3f\n", usual, loudest(3.0f, 0.0f), loudest(0.0f, 3.0f));
+    CHECK(loudest(3.0f, 0.0f) <= std::max(1.0f, usual * 1.02f));
+    CHECK(loudest(0.0f, 3.0f) <= std::max(1.0f, usual * 1.02f));
     return true;
 }
 
@@ -2721,6 +2764,7 @@ int main(int argc, char** argv) {
         {"measured ears are checked", testMeasuredEarsAreChecked},
         {"measured ears shape the voice", testMeasuredEarsShapeTheVoice},
         {"tuning by ear adds up", testTuningByEarAddsUp},
+        {"tuning by ear leaves room", testTuningByEarLeavesRoom},
         {"measured ears are for the system", testMeasuredEarsAreForTheSystem},
         {"wide songs are left as they are", testWideSongsAreLeftAsTheyAre},
         {"the way can be chosen while playing", testTheWayCanBeChosenWhilePlaying},

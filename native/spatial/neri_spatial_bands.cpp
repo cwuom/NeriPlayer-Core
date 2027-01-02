@@ -112,7 +112,8 @@ std::optional<MeasuredEars> measuredEars(const float* values, size_t count) {
     if (count > kMeasured) {
         out.presence = values[kMeasured];
         out.treble = values[kMeasured + 1];
-        if (!(std::fabs(out.presence) <= kMostTuned && std::fabs(out.treble) <= kMostTuned)) {
+        out.bass = values[kMeasured + 2];
+        if (!(std::fabs(out.presence) <= kMostTuned && std::fabs(out.treble) <= kMostTuned && std::fabs(out.bass) <= kMostTuned)) {
             return std::nullopt;
         }
     }
