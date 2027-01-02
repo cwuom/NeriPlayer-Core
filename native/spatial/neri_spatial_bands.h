@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cmath>
+#include <optional>
 #include <vector>
 
 namespace neri::spatial {
@@ -17,6 +19,9 @@ constexpr int kGroups = kLowGroups + kSideGroups;
 
 /** 摆位数据每格多长；和采样率无关，播放时按时间取 */
 constexpr double kFrameSeconds = 1024.0 / 44100.0;
+
+/** 坏掉的采样当成静音：一个非数就能毁掉整首的分析，或者让后面的声音全部消失 */
+inline float sane(float sample) { return std::fabs(sample) < 1000.0f ? sample : 0.0f; }
 
 constexpr int groupOf(int fine) { return fine < kLowBands ? fine / 4 : kLowGroups + (fine - kLowBands) / 3; }
 
@@ -45,9 +50,21 @@ struct Ear {
 
 const std::array<Ear, kFineBands>& earTable();
 
-/** 声音全在中置或全在正前方时，补多少 dB 才和原曲在耳边一样响；超出上限的不硬补 */
+/** 在用户自己的手机和耳机上量出来的。耳机没塞进耳朵，低音漏掉了，from 以下量不准，那里用 earTable 顶着、不补音色 */
+struct MeasuredEars {
+    std::array<Ear, kFineBands> bands;
+    double from;
+};
+/** 每段依次是 centre、front、side、frontPair、sidePair、centreFrontRe、sameRe、acrossRe；没量到的低频全是 0 */
+constexpr int kMeasuredParts = 8;
+/** values 一共 kFineBands * kMeasuredParts 个；数量不对、有坏值，或者 1.5 kHz 以上有没量到的，返回空 */
+std::optional<MeasuredEars> measuredEars(const float* values, size_t count);
+
+/** 音色最多补多少 dB，超出的不硬补 */
 constexpr float kToneLimit = 6.0f;
-float centreTone(int group);
-float frontTone(int group);
+/** 量出来的凹陷最多补这么多：头一转凹陷就换了频率，补多了反而尖 */
+constexpr float kMeasuredLift = 2.0f;
+/** 没分析过的歌，当它左右有这么像 */
+float usualSame(int group);
 
 } // namespace neri::spatial

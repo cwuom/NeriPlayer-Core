@@ -2,3 +2,4 @@
 * text=auto eol=lf
 fixtures/sync/** binary
 youtube/assets/** -text
+spatial/assets/** binary

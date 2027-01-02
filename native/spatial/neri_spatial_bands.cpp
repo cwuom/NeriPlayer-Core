@@ -14,22 +14,13 @@ constexpr double kHighest = 16000.0;
 double toErb(double hz) { return 21.4 * std::log10(1.0 + 0.00437 * hz); }
 double fromErb(double erb) { return (std::pow(10.0, erb / 21.4) - 1.0) / 0.00437; }
 
-float toneOf(int group, float Ear::* speaker) {
-    float sum = 0.0f;
-    int members = 0;
-    for (int fine = 0; fine < kFineBands; ++fine) {
-        if (groupOf(fine) == group) {
-            sum += earTable()[fine].*speaker;
-            ++members;
-        }
-    }
-    return std::clamp(-10.0f * std::log10(sum / static_cast<float>(members)), -kToneLimit, kToneLimit);
-}
+/** 48 首歌的平均值：低音几乎一样，越往上越宽 */
+constexpr float kUsualSame[kGroups] = {0.93f, 0.91f, 0.85f, 0.79f, 0.74f, 0.67f, 0.65f, 0.66f, 0.66f, 0.64f, 0.65f, 0.65f, 0.63f, 0.63f, 0.62f, 0.64f, 0.61f,
+                                       0.60f, 0.60f, 0.62f, 0.62f, 0.61f, 0.60f, 0.59f, 0.57f, 0.56f, 0.57f, 0.58f, 0.57f, 0.58f, 0.60f, 0.57f, 0.54f, 0.54f};
 
 } // namespace
 
-float centreTone(int group) { return toneOf(group, &Ear::centre); }
-float frontTone(int group) { return toneOf(group, &Ear::front); }
+float usualSame(int group) { return kUsualSame[group]; }
 
 const std::array<double, kFineBands + 1>& fineEdges() {
     static const std::array<double, kFineBands + 1> edges = [] {
@@ -85,6 +76,60 @@ const std::array<Ear, kFineBands>& earTable() {
 #include "spatial/neri_spatial_ear.inc"
     }};
     return table;
+}
+
+namespace {
+
+/** 这一段量到了，而且数值说得通：两路互相加强的部分不会比它们自己还大 */
+bool plausible(const Ear& ear) {
+    constexpr float kMost = 100.0f;
+    constexpr float kSlack = 1.2f;
+    for (const float power : {ear.centre, ear.front, ear.side}) {
+        if (!(power > 1.0f / kMost && power < kMost)) {
+            return false;
+        }
+    }
+    const auto within = [&](float pair, float a, float b) { return std::fabs(pair) <= kSlack * std::sqrt(a * b); };
+    return within(ear.frontPair, ear.front, ear.front) && within(ear.sidePair, ear.side, ear.side) && within(ear.centreFrontRe, ear.centre, ear.front) &&
+           within(ear.sameRe, ear.front, ear.side) && within(ear.acrossRe, ear.front, ear.side);
+}
+
+} // namespace
+
+std::optional<MeasuredEars> measuredEars(const float* values, size_t count) {
+    constexpr double kLatest = 1500.0;
+    if (values == nullptr || count != static_cast<size_t>(kFineBands) * kMeasuredParts) {
+        return std::nullopt;
+    }
+    MeasuredEars out{earTable(), 0.0};
+    int first = 0;
+    while (first < kFineBands && values[static_cast<size_t>(first) * kMeasuredParts] == 0.0f) {
+        ++first;
+    }
+    if (first == kFineBands || fineEdges()[static_cast<size_t>(first)] > kLatest) {
+        return std::nullopt;
+    }
+    out.from = fineEdges()[static_cast<size_t>(first)];
+    double level = 0.0;
+    for (int band = first; band < kFineBands; ++band) {
+        const float* from = values + static_cast<size_t>(band) * kMeasuredParts;
+        Ear& ear = out.bands[static_cast<size_t>(band)];
+        ear = Ear{from[0], from[1], from[2], from[3], from[4], from[5], 0.0f, 0.0f, 0.0f, from[6], 0.0f, from[7], 0.0f};
+        if (!plausible(ear)) {
+            return std::nullopt;
+        }
+        // 左右像平常的歌时，两边的声音到耳边有多响
+        level += std::log(std::max(ear.front + usualSame(groupOf(band)) * ear.frontPair, 0.01f));
+    }
+    // 只抹平高低起伏，整体响度和低音与高音的比例照系统原来的
+    const auto even = static_cast<float>(std::exp(-level / (kFineBands - first)));
+    for (int band = first; band < kFineBands; ++band) {
+        Ear& ear = out.bands[static_cast<size_t>(band)];
+        for (float Ear::*part : {&Ear::centre, &Ear::front, &Ear::side, &Ear::frontPair, &Ear::sidePair, &Ear::centreFrontRe, &Ear::sameRe, &Ear::acrossRe}) {
+            ear.*part *= even;
+        }
+    }
+    return out;
 }
 
 } // namespace neri::spatial

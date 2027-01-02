@@ -26,3 +26,16 @@ Authors of these files before the move, from the commits of both repositories: [
 ## Measured data
 
 `native/spatial/neri_spatial_ear.inc` holds 13 numbers for each of 104 frequency bands: how much energy each of the 5.1 channels sends to the two ears, and how the channels add up there. They were measured on 31 December 2026 from the output of the generic head of `AUSpatialMixer` on macOS, averaged over three head directions and over left and right. The file contains no impulse responses, and none can be reconstructed from it. The renderer only uses the numbers to keep the tone of the song unchanged.
+
+`native/spatial/neri_spatial_head.inc` holds 72 numbers used when the app renders for headphones itself: how much later and how much quieter a sound from the front and from the sides reaches the far ear, for 34 groups of frequencies. They were computed on 2 January 2027 from the [HRTF measurements of a KEMAR dummy head](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin, MIT Media Lab, 1994, which may be used without restrictions as long as the authors are cited. The set `diffuse.zip` at elevation 0 was used, at 45° and 110°, and the peaks that belong to the dummy's own ears were smoothed out. The measurements themselves are not included.
+
+`native/spatial/neri_spatial_turn.inc` holds 98 numbers used together with them: how much louder or quieter each pitch from 1 to 16 kHz is when the same sound comes from the front (30°) or from behind the side (110°), compared with the average of the two. They were computed on 2 January 2027 from the same KEMAR measurements (set `diffuse.zip`, elevation 0) and smoothed to a third of an octave.
+
+## Trained data
+
+`spatial/assets/spatial/shares.bin` holds the weights of a small network that tells how loud vocals, drums, bass, guitar, piano and everything else are in each band of a song. NeriPlayer trained it from scratch in January 2027. The code that runs it is `native/spatial/neri_spatial_net.cpp`.
+
+- **Songs**: tracks from the [Free Music Archive](https://github.com/mdeff/fma) under CC0, public domain, CC BY or CC BY-SA. [spatial/credits.csv](./spatial/credits.csv) names all 10,662 of them with artist and license. No song and no part of a song is in the file.
+- **Answers it learned from**: the loudness of each instrument as separated by `htdemucs_6s` of [Demucs](https://github.com/adefossez/demucs) (MIT) and, for vocals, by [Mel-Band RoFormer Duality](https://huggingface.co/Aname-Tommy/Mel-Band-Roformer_Duality) (Apache-2.0). Neither model is included.
+- **License**: [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), because some of the songs are shared under that condition.
+- [MUSDB18-HQ](https://doi.org/10.5281/zenodo.3338373) and [BabySlakh](https://zenodo.org/records/4603870) were used for measuring only, not for training.
