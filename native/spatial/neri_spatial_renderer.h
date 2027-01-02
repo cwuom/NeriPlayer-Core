@@ -41,8 +41,7 @@ private:
 /** 六个声道一起压，超过上限前就开始收，不改变方向感 */
 class SpatialLimiter {
 public:
-    static constexpr int kStep = 64;
-    static constexpr int kAhead = 4;
+    static constexpr int kAhead = 8;
     static constexpr float kCeiling = 0.98f;
 
     explicit SpatialLimiter(double sampleRate);
@@ -50,8 +49,11 @@ public:
     /** peaks[0] 是马上要输出的一小段，后面是接下来的几段；返回这一小段末尾的增益 */
     float next(const float* peaks);
     float gain() const { return gain_; }
+    /** 一小段有多少帧，不管采样率都约 1.4 毫秒。采样率高时不跟着加长，收得太快会发破 */
+    int step() const { return step_; }
 
 private:
+    int step_;
     float gain_ = 1.0f;
     float release_;
 };
@@ -139,7 +141,7 @@ class SpatialRenderer {
 public:
     static constexpr int kChannels = 6;
     static constexpr int kEars = 2;
-    /** 整体留 2 dB 余量：人声集中到一个声道后峰值更高，不留就要靠限幅器一直压着，听起来忽大忽小 */
+    /** 整体留 2 dB 余量。拆开摆还会更高的歌，再按它最响的地方多留，见 Recipe::topMiddle */
     static constexpr float kHeadroom = 0.794f;
 
     /** maxBlock：一次最多喂多少帧。map 是空的就不能用 */
@@ -159,7 +161,7 @@ public:
     /** 换一套个人设置，从下一小段开始生效，不会断音。和 push 在同一条线上调用 */
     void season(const Taste& taste);
     /** 多喂这么多，以后每喂 n 帧就一定取得到 n 帧；限幅器凑满一步才出声，所以要多算一步 */
-    int latency() const { return size_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 1); }
+    int latency() const { return size_ + limiter_.step() * (SpatialLimiter::kAhead + 1); }
 
     /** 从歌的这个位置重新开始，已经核对出来的时间差留着 */
     void start(double songSeconds);
@@ -197,6 +199,8 @@ private:
     void shapePlaces(double at);
     /** 这首歌现在该不该拆开摆 */
     bool places() const;
+    /** 拆开摆时整首歌统一乘多少，最响的地方才不会超出上限；自己调高了什么，也一起算进来 */
+    float roomLeft() const;
     void shape(double at);
     /** 这一小段变成 5.1，或者直接变成两只耳朵听到的 */
     void spread();
@@ -293,6 +297,9 @@ private:
     bool finished_ = false;
     /** 拆开摆的有几成 */
     float trust_ = 1.0f;
+    /** 拆开摆的时候整首歌统一乘多少，和这一刻实际乘多少 */
+    float hold_ = 1.0f;
+    float level_ = 1.0f;
     double shift_ = 0.0;
     float lowestGain_ = 1.0f;
 

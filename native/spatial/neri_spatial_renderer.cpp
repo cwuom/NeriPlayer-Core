@@ -21,13 +21,9 @@ constexpr float kTrustStep = 1.0f / 22.0f;
 /** 反射里 250 Hz 以下不要，7 kHz 以上慢慢减弱 */
 constexpr double kWallLow = 250.0;
 constexpr double kWallHigh = 7000.0;
-/** 只抬人声，这以下多半是贝斯 */
-constexpr double kLiftFrom = 150.0;
 /** 低音听不出方向，左右相反的从音箱的位置放出来还会互相抵消：这以下照原曲，到 kPlacedFull 才全部摆位 */
 constexpr double kPlacedFrom = 120.0;
 constexpr double kPlacedFull = 250.0;
-/** 这以下的人声和贝斯慢慢改成照原曲放在前面两侧 */
-constexpr double kCentredFrom = 120.0;
 /** 左右一样的声音每隔三分之一个八度换一边，合起来音色不变；低音不散 */
 constexpr double kOpenPerOctave = 1.5;
 constexpr double kOpenAt = 300.0;
@@ -37,8 +33,10 @@ constexpr double kOpenFull = 500.0;
 constexpr float kMostStrength = 6.0f;
 /** 自动平衡再加上自己调的，人声和伴奏之间一共最多差出这么多 dB */
 constexpr float kMostApart = 9.0f;
-/** 压人声时伴奏最多抬这么多 dB：几乎清唱的地方，剩下的那点底噪和串音不能跟着放大 */
-constexpr float kMostBacking = 3.0f;
+/** 推算的最高点留到这么多 dB，再加上整体的 2 dB 余量就是 −0.5。零星超出来的由限幅器收；定高了会发破，定低了白白变小声 */
+constexpr float kHottest = 1.5f;
+/** 限幅器收完以后多久放开一大半，单位秒 */
+constexpr double kRelease = 0.4;
 /** 低音和高音在这里正好加一半 */
 constexpr double kLowAt = 180.0;
 constexpr double kHighAt = 4500.0;
@@ -89,11 +87,6 @@ float openAt(double hz) {
 float openPower(double hz, float depth) {
     const float one = gainOf(2.0f * depth * openAt(hz));
     return (one + 1.0f / one) / 2.0f;
-}
-
-float centredAt(double hz) {
-    const double ratio = hz / kCentredFrom;
-    return static_cast<float>(1.0 - 1.0 / (1.0 + ratio * ratio * ratio * ratio));
 }
 
 /** 两只耳朵平均收到多少能量，进去的声音总能量是 1。front、back 是左右两路各有多少到前面和环绕，open 见 openPower */
@@ -190,7 +183,8 @@ void SpatialAlignment::decide() {
     }
 }
 
-SpatialLimiter::SpatialLimiter(double sampleRate) : release_(static_cast<float>(1.0 - std::exp(-kStep / (0.15 * sampleRate)))) {}
+SpatialLimiter::SpatialLimiter(double sampleRate)
+    : step_(64 * static_cast<int>(std::clamp(std::lround(sampleRate / 48000.0), 1l, 8l))), release_(static_cast<float>(1.0 - std::exp(-step_ / (kRelease * sampleRate)))) {}
 
 void SpatialLimiter::reset() { gain_ = 1.0f; }
 
@@ -334,11 +328,11 @@ SpatialRenderer::SpatialRenderer(std::shared_ptr<const SpatialMap> map, bool usa
     for (auto& place : gain_) {
         place.resize(static_cast<size_t>(bins));
     }
-    const int held = size_ + hop_ + SpatialLimiter::kStep * (SpatialLimiter::kAhead + 2);
+    const int held = size_ + hop_ + limiter_.step() * (SpatialLimiter::kAhead + 2);
     for (auto& channel : mixed_) {
         channel.resize(static_cast<size_t>(held));
     }
-    peaks_.resize(static_cast<size_t>(held / SpatialLimiter::kStep + 1));
+    peaks_.resize(static_cast<size_t>(held / limiter_.step() + 1));
     queue_.resize(static_cast<size_t>(maxBlock_ + 4 * size_) * static_cast<size_t>(channels()));
     if (valid_) {
         if (direct_) {
@@ -390,6 +384,22 @@ bool SpatialRenderer::place(std::shared_ptr<const SpatialMap> map) {
     return true;
 }
 
+float SpatialRenderer::roomLeft() const {
+    if (map_ == nullptr) {
+        return 1.0f;
+    }
+    const Recipe& recipe = map_->recipe();
+    const float lift = taste_.calibrate ? recipe.lift : 0.0f;
+    const Balance usual = balanceOf(recipe.lift, recipe.sung);
+    const Balance now = balanceOf(std::clamp(taste_.voice + lift, -kMostApart, kMostApart), recipe.sung);
+    const float voice = 20.0f * std::log10(now.voice / usual.voice);
+    const float backing = 20.0f * std::log10(now.backing / usual.backing);
+    const float louder = std::max({voice, backing + std::max({taste_.drums, taste_.bass, taste_.others}), 0.0f}) + std::max({taste_.low, taste_.high / 3.0f, 0.0f});
+    // 正中那个声道只有交给系统时才有，自己渲染的一开始就合到了耳朵里
+    const float top = direct_ ? recipe.topEar : std::max(recipe.topMiddle, recipe.topEar);
+    return gainOf(std::min(0.0f, kHottest - top - louder));
+}
+
 bool SpatialRenderer::places() const { return map_ != nullptr && (taste_.way == Taste::Way::kPlaced || (taste_.way == Taste::Way::kAuto && !map_->recipe().plain)); }
 
 /** 声音换了地方，到耳边会变响变亮，人声就显得远。按这首歌里每处声音自己的左右关系补回来 */
@@ -397,6 +407,7 @@ void SpatialRenderer::prepareTone() {
     const Recipe recipe = map_ != nullptr ? map_->recipe() : Recipe{};
     const float deeper = taste_.low + (taste_.calibrate ? recipe.low : 0.0f);
     const float brighter = taste_.high + (taste_.calibrate ? recipe.high : 0.0f);
+    hold_ = roomLeft();
     const std::array<float, 2> depth{recipe.openFront * taste_.open, recipe.openAround * taste_.open};
     const float limit = gainOf(kToneLimit);
     if (direct_) {
@@ -602,6 +613,7 @@ void SpatialRenderer::shape(double at) {
     const bool covered = map_ != nullptr && at > -2.0 - kFrameDelay && at < map_->frames() + 1.0;
     const float wanted = covered && places() && alignment_.matches() ? 1.0f : 0.0f;
     trust_ = std::clamp(wanted, trust_ - kTrustStep, trust_ + kTrustStep);
+    level_ = kGain * (1.0f + trust_ * (hold_ - 1.0f));
     for (auto& gain : gain_) {
         std::fill(gain.begin(), gain.end(), 0.0f);
     }
@@ -618,14 +630,8 @@ void SpatialRenderer::shapePlaces(double at) {
     const auto part = static_cast<float>(position - low);
     const auto now = [&](auto value) { return value(low) + (value(high) - value(low)) * part; };
     // 整首歌里人声和伴奏各加多少都不变，开口唱、停下来时伴奏也不会跟着起伏
-    const float more = gainOf(std::clamp(taste_.voice + (taste_.calibrate ? map_->recipe().lift : 0.0f), -kMostApart, kMostApart));
-    const float sung = map_->recipe().sung;
-    float backing = 1.0f / std::sqrt(sung * more * more + 1.0f - sung);
-    float voice = more * backing;
-    if (backing > gainOf(kMostBacking)) {
-        backing = gainOf(kMostBacking);
-        voice = std::sqrt((1.0f - (1.0f - sung) * backing * backing) / sung);
-    }
+    const float lift = taste_.calibrate ? map_->recipe().lift : 0.0f;
+    const auto [voice, backing] = balanceOf(std::clamp(taste_.voice + lift, -kMostApart, kMostApart), map_->recipe().sung);
     const float bass = backing * gainOf(taste_.bass);
     const float drums = backing * gainOf(taste_.drums);
     const float others = backing * gainOf(taste_.others);
@@ -638,7 +644,7 @@ void SpatialRenderer::shapePlaces(double at) {
         const Around& ear = around_[band];
         const float power = (1.0f - behind) * ear.front + behind * ear.back + std::sqrt(behind * (1.0f - behind)) * ear.cross + ear.room;
         const float tone = others * flat_[band] * std::clamp(1.0f / std::sqrt(std::max(power, 1e-6f)), 1.0f / limit, limit);
-        shares[kCentreLane][band] = middle * (fineCentre(band) > kLiftFrom ? voice : bass);
+        shares[kCentreLane][band] = middle * (fineCentre(band) > kLiftFrom ? voice * gainOf(-calmAt(fineCentre(band), lift)) : bass);
         shares[kFrontLane][band] = (1.0f - middle - around) * drums;
         shares[kRestLane][band] = shares[kFrontLane][band] + around * others;
         shares[kNearbyLane][band] = around * tone * std::sqrt(1.0f - behind);
@@ -719,7 +725,7 @@ void SpatialRenderer::spread() {
         outRe_[bin] = gain * (re_[0][bin] + re_[1][bin]);
         outIm_[bin] = gain * (im_[0][bin] + im_[1][bin]);
     }
-    transform(mixed_[2], ready_, kGain);
+    transform(mixed_[2], ready_, level_);
     for (size_t side = 0; side < 2; ++side) {
         const float* xr = re_[side].data();
         const float* xi = im_[side].data();
@@ -730,7 +736,7 @@ void SpatialRenderer::spread() {
         const float* behind = gain_[kBehindLane].data();
         const float* drums = lean_[0][side].data();
         const float* others = lean_[1][side].data();
-        const float level = kGain * balance_[side];
+        const float level = level_ * balance_[side];
         for (size_t bin = 0; bin < bins; ++bin) {
             const float other = centre[bin] * centred_[bin] / 2.0f;
             const float own = centre[bin] - other + asIs * plain_[bin] + front[bin] * drumsFront_[bin] * drums[bin] + nearby[bin] * others[bin];
@@ -788,7 +794,7 @@ void SpatialRenderer::spreadToEars() {
     for (size_t ear = 0; ear < 2; ++ear) {
         outRe_.swap(earRe_[ear]);
         outIm_.swap(earIm_[ear]);
-        transform(mixed_[ear], ready_, kGain * balance_[ear]);
+        transform(mixed_[ear], ready_, level_ * balance_[ear]);
         outRe_.swap(earRe_[ear]);
         outIm_.swap(earIm_[ear]);
     }
@@ -808,7 +814,7 @@ void SpatialRenderer::reflect() {
             outRe_[bin] = send * re_[side][bin];
             outIm_[bin] = send * im_[side][bin];
         }
-        sendToRoom(side == 0 ? SpatialRoom::kLeft : SpatialRoom::kRight, kGain * balance_[side]);
+        sendToRoom(side == 0 ? SpatialRoom::kLeft : SpatialRoom::kRight, level_ * balance_[side]);
     }
     const float whole = (1.0f - trust_) * sent_.whole;
     const float* drums = gain_[kFrontLane].data();
@@ -818,7 +824,7 @@ void SpatialRenderer::reflect() {
         outRe_[bin] = send * (balance_[0] * re_[0][bin] + balance_[1] * re_[1][bin]);
         outIm_[bin] = send * (balance_[0] * im_[0][bin] + balance_[1] * im_[1][bin]);
     }
-    sendToRoom(SpatialRoom::kRest, kGain);
+    sendToRoom(SpatialRoom::kRest, level_);
 }
 
 void SpatialRenderer::quietRoom() {
@@ -839,34 +845,34 @@ void SpatialRenderer::sendToRoom(SpatialRoom::Source source, float gain) {
 
 /** 把已经叠完的声音过限幅器，送进输出队列 */
 void SpatialRenderer::emit() {
-    constexpr int kStep = SpatialLimiter::kStep;
+    const int step = limiter_.step();
     constexpr int kAhead = SpatialLimiter::kAhead;
-    const int steps = ready_ / kStep;
-    for (int step = 0; step < steps; ++step) {
+    const int steps = ready_ / step;
+    for (int at = 0; at < steps; ++at) {
         float peak = 0.0f;
         for (const auto& channel : mixed_) {
-            for (int i = step * kStep; i < (step + 1) * kStep; ++i) {
+            for (int i = at * step; i < (at + 1) * step; ++i) {
                 peak = std::max(peak, std::fabs(channel[i]));
             }
         }
-        peaks_[step] = peak;
+        peaks_[at] = peak;
     }
     const int usable = std::max(0, steps - kAhead);
     const int count = channels();
     const int capacity = static_cast<int>(queue_.size()) / count;
-    for (int step = 0; step < usable; ++step) {
+    for (int part = 0; part < usable; ++part) {
         const float from = limiter_.gain();
-        const float to = limiter_.next(&peaks_[step]);
+        const float to = limiter_.next(&peaks_[part]);
         lowestGain_ = std::min(lowestGain_, to);
-        for (int i = 0; i < kStep; ++i) {
+        for (int i = 0; i < step; ++i) {
             if (skip_ > 0) {
                 --skip_;
                 continue;
             }
-            const float gain = from + (to - from) * static_cast<float>(i + 1) / kStep;
+            const float gain = from + (to - from) * static_cast<float>(i + 1) / static_cast<float>(step);
             const int at = (queueStart_ + queued_) % capacity;
             float* frame = &queue_[static_cast<size_t>(at * count)];
-            const int source = step * kStep + i;
+            const int source = part * step + i;
             const auto value = [&](int channel) { return std::clamp(mixed_[channel][source] * gain, -1.0f, 1.0f); };
             for (int channel = 0; channel < count; ++channel) {
                 frame[channel] = value(channel);
@@ -875,7 +881,7 @@ void SpatialRenderer::emit() {
             ++emitted_;
         }
     }
-    const int done = usable * kStep;
+    const int done = usable * step;
     for (auto& channel : mixed_) {
         std::copy(channel.begin() + done, channel.end(), channel.begin());
         std::fill(channel.end() - done, channel.end(), 0.0f);

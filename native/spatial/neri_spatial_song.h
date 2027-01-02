@@ -22,6 +22,8 @@ public:
     /** 一格里原曲左右两边的能量和互相关，按输出的 104 个频带 */
     struct Stereo {
         std::array<float, SharesNet::kOutBands> ll, rr, re, im;
+        /** 这一格里波形最高到多少：左右合成一个声道（加起来除以根号二），和左右里高的那边 */
+        float middle = 0.0f, side = 0.0f;
     };
 
     explicit SpatialSong(double sampleRate);
@@ -75,6 +77,8 @@ private:
     vocalsep::RealFft fft_;
     bool valid_;
     std::vector<float> window_, scratch_;
+    /** 每个窗口里正中的这一段归它找最高点，前后两个窗口的接得上 */
+    size_t peakFrom_ = 0, peakTo_ = 0;
     std::array<std::vector<float>, 2> input_, re_, im_;
     std::vector<Weight> fine_, coarse_;
     /** input_ 里第一个采样在歌里的位置 */

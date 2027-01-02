@@ -25,6 +25,8 @@ constexpr float kRoomSlope = 18.0f;
 /** 音色只补差距的一半，原来怎么混的还听得出来 */
 constexpr float kHalfway = 0.5f;
 constexpr float kMostShelf = 1.5f;
+/** 自动加高音只加这么多：加得再多，镲和齿音就刺耳了 */
+constexpr float kMostBright = 0.75f;
 /**
  * 人声要比伴奏大这么多 dB：1975 年以后的流行歌平均大 1 dB，让人自己调，多数人还要更大；
  * 网络认出来的比真的高 0.9 dB（49 首有真分轨的歌），一起算进来
@@ -32,11 +34,24 @@ constexpr float kMostShelf = 1.5f;
  * 出处：Gerdes 和 Siedenburg 2023，JASA Express Letters；欧洲声学大会 2025，论文 716
  */
 constexpr float kBalanced = 2.0f;
-/** 相对伴奏最多加减多少 dB。再大的话，认错的地方就听得出来了 */
-constexpr float kMostBalance = 6.0f;
+/** 人声最多抬、最多压多少 dB。抬得再多，高音会刺耳，认错的乐器也会跟着冒出来 */
+constexpr float kMostLift = 3.0f;
+constexpr float kMostPress = 6.0f;
+/**
+ * 把握不到前一个就不抬，到后一个才全抬，中间按比例
+ *
+ * 把握是认出来的人声按响度平均的占比。50 首有真分轨的歌上，它和真的有几成是人声几乎一致（排序相关 0.91）；
+ * 去掉人声的伴奏，认错的那些把握一半在 0.2 以下
+ */
+constexpr double kUnsure = 0.5;
+constexpr double kSure = 0.8;
 /** 人声占不到这么多的格子当成没在唱；唱着的格子不到这么多，当成没有人声的歌 */
 constexpr float kSinging = 0.1f;
 constexpr double kLeastSung = 0.05;
+/** 留余量时看到这么多的格子为止，再高的极少 */
+constexpr double kNearlyAll = 0.999;
+/** 换了地方的乐器补过音色，到耳边比按能量推算的再高这么多 dB（26 首流行歌平均） */
+constexpr float kEarMore = 1.0f;
 constexpr float kNearFrom = 0.75f;
 constexpr float kNearSlope = 1.2f;
 constexpr float kMostNear = 0.5f;
@@ -153,27 +168,32 @@ void SceneMaker::hearSinging(const SpatialSong& song, const float* shares) {
     const auto& stereo = song.stereo(cells());
     double voice = 0.0;
     double heard = 0.0;
+    double sure = 0.0;
     for (int band = 0; band < kFineBands; ++band) {
         const double whole = static_cast<double>(stereo.ll[band]) + stereo.rr[band];
         const double energy = loudnessOf(fineCentre(band)) * whole;
         energy_[static_cast<size_t>(band)] += whole;
-        voice += energy * shares[static_cast<size_t>(kVoice) * kFineBands + static_cast<size_t>(band)];
+        const double part = shares[static_cast<size_t>(kVoice) * kFineBands + static_cast<size_t>(band)];
+        voice += energy * part;
+        sure += energy * part * part;
         heard += energy;
     }
     voice_.push_back(static_cast<float>(voice));
     rest_.push_back(static_cast<float>(heard - voice));
+    sure_.push_back(static_cast<float>(sure));
 }
 
 /**
  * 人声太小的歌往上抬，太大的往下压，整首歌只用这一个值，从头到尾不变
  *
- * 只看有人唱的地方两边差多少。没有人唱的歌不动，不然抬的是认错的乐器
+ * 只看有人唱的地方两边差多少。认得越没把握，动得越少；没有人唱的歌不动，不然抬的是认错的乐器
  */
 void SceneMaker::balanceVoice() {
     double voice = 0.0;
     double rest = 0.0;
     double sungVoice = 0.0;
     double sungRest = 0.0;
+    double sure = 0.0;
     size_t sung = 0;
     for (size_t at = 0; at < voice_.size(); ++at) {
         voice += voice_[at];
@@ -181,13 +201,44 @@ void SceneMaker::balanceVoice() {
         if (voice_[at] > kSinging * (voice_[at] + rest_[at])) {
             sungVoice += voice_[at];
             sungRest += rest_[at];
+            sure += sure_[at];
             ++sung;
         }
     }
     scene_.recipe.sung = voice + rest > 0.0 ? static_cast<float>(std::clamp(voice / (voice + rest), 0.0, 1.0)) : 0.0f;
     if (static_cast<double>(sung) >= kLeastSung * static_cast<double>(voice_.size()) && sungVoice > 0.0 && sungRest > 0.0) {
-        scene_.recipe.lift = std::clamp(kBalanced - static_cast<float>(10.0 * std::log10(sungVoice / sungRest)), -kMostBalance, kMostBalance);
+        const float lift = std::clamp(kBalanced - static_cast<float>(10.0 * std::log10(sungVoice / sungRest)), -kMostPress, kMostLift);
+        scene_.recipe.lift = lift * static_cast<float>(std::clamp((sure / sungVoice - kUnsure) / (kSure - kUnsure), 0.0, 1.0));
     }
+}
+
+/**
+ * 算拆开摆以后最响的地方会到多高：人声抬起来、集中到一个声道，峰值比原曲高得多
+ *
+ * 每一格按能量变了多少倍，推算波形的最高点也变多少倍；极少数特别高的留给限幅器
+ */
+void SceneMaker::findTops() {
+    if (tops_.empty()) {
+        return;
+    }
+    const Recipe& recipe = scene_.recipe;
+    const Balance gain = balanceOf(recipe.lift, recipe.sung);
+    const float deep = gain.backing * std::pow(10.0f, recipe.low / 20.0f);
+    std::vector<float> middles;
+    std::vector<float> ears;
+    for (const Top& top : tops_) {
+        const float voice = gain.voice * gain.voice;
+        const float rest = gain.backing * gain.backing;
+        middles.push_back(top.middle * std::sqrt((voice * top.voice + deep * deep * top.bass) / (top.together + kTiny)));
+        ears.push_back(top.side * std::sqrt((voice * top.sung + deep * deep * top.deep + rest * top.rest) / (top.all + kTiny)));
+    }
+    const auto topOf = [](std::vector<float>& values) {
+        const auto at = values.begin() + static_cast<ptrdiff_t>(static_cast<double>(values.size() - 1) * kNearlyAll);
+        std::nth_element(values.begin(), at, values.end());
+        return 20.0f * std::log10(std::max(*at, 1e-4f));
+    };
+    scene_.recipe.topMiddle = topOf(middles);
+    scene_.recipe.topEar = topOf(ears) + kEarMore;
 }
 
 /** 本来就宽的乐器（双吉他、铺底、混响）先去身后，正中的主奏和混着人声的地方留在前面 */
@@ -232,6 +283,9 @@ void SceneMaker::add(const SpatialSong& song, const std::vector<float>& shares) 
         const auto& stereo = song.stereo(cells());
         auto& middles = scene_.middle.emplace_back();
         auto& arounds = scene_.around.emplace_back();
+        Top& top = tops_.emplace_back();
+        top.middle = stereo.middle;
+        top.side = stereo.side;
         for (int band = 0; band < kFineBands; ++band) {
             const auto of = [&](Stem stem) { return shares[row + static_cast<size_t>(stem) * kFineBands + band]; };
             const float others = of(kGuitar) + of(kPiano) + of(kOther);
@@ -240,6 +294,14 @@ void SceneMaker::add(const SpatialSong& song, const std::vector<float>& shares) 
             const float cared = kVoiceCare * of(kVoice) + of(kBass);
             middles[band] = levelOf(cared / (cared + front + around + kTiny));
             arounds[band] = levelOf(around / (front + around + kTiny));
+            const float whole = stereo.ll[band] + stereo.rr[band];
+            const float share = static_cast<float>(middles[band]) / kTop;
+            const float together = std::max(0.0f, whole + 2.0f * stereo.re[band]) / 2.0f;
+            top.all += whole;
+            top.together += together;
+            (fineCentre(band) > kLiftFrom ? top.voice : top.bass) += share * share * together * centredAt(fineCentre(band)) * centredAt(fineCentre(band));
+            (fineCentre(band) > kLiftFrom ? top.sung : top.deep) += share * share * whole;
+            top.rest += (1.0f - share) * (1.0f - share) * whole;
             const float parts[kPlaces] = {of(kVoice) + of(kBass), front, around};
             for (int place = 0; place < kPlaces; ++place) {
                 count(sums_[place][groupOf(band)], parts[place], stereo, band);
@@ -330,12 +392,13 @@ Scene SceneMaker::finish(const std::vector<float>& loudness) {
     scene_.recipe.room = same ? std::clamp(kRoomMiddle + kRoomSlope * (*same - 0.5f), kLeastRoom, kMostRoom) : kLeastRoom;
     scene_.recipe.near = same ? std::clamp(kNearSlope * (kNearFrom - *same), 0.0f, kMostNear) : 0.0f;
     scene_.recipe.low = backToUsual(kDeep, kUsualDeep);
-    scene_.recipe.high = backToUsual(kBright, kUsualBright);
+    scene_.recipe.high = std::min(backToUsual(kBright, kUsualBright), kMostBright);
     scene_.recipe.plain = around_ <= kLeastAround * all_ || same.value_or(0.0f) < kWidest;
     scene_.recipe.openFront = kOpenDrums * likeness(drums_.ll, drums_.rr, drums_.re);
     scene_.recipe.openAround = kOpenOthers * likeness(others_.ll, others_.rr, others_.re);
     placeBehind();
     balanceVoice();
+    findTops();
     scene_.loud.reserve(loudness.size());
     for (const float value : loudness) {
         scene_.loud.push_back(static_cast<uint8_t>(std::clamp(std::lround((value - kLoudFloor) / kLoudStep), 0l, 63l)));

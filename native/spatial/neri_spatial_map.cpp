@@ -12,10 +12,17 @@ namespace {
 constexpr std::array<uint8_t, 4> kMagic{'N', 'S', 'P', '2'};
 /** 标志、版本、格数、校验和 */
 constexpr size_t kHeaderSize = 16;
-constexpr size_t kRecipeSize = 9;
+constexpr size_t kRecipeSize = 11;
 constexpr size_t kSoundSize = 3 * kPlaces * kGroups;
 constexpr float kRoomStep = 0.25f;
 constexpr float kShelfStep = 0.1f;
+/** 几乎清唱的地方压人声时，剩下的那一点伴奏最多抬这么多 dB */
+constexpr float kMostBacking = 3.0f;
+/** 从哪里开始少抬人声，到哪里只抬一半 */
+constexpr double kCalmFrom = 1500.0;
+constexpr double kCalmFull = 2500.0;
+/** 这以下的人声和贝斯慢慢改成照原曲放在前面两侧 */
+constexpr double kCentredFrom = 120.0;
 constexpr float kOpenStep = 0.05f;
 
 void put32(std::vector<uint8_t>& out, uint32_t value) {
@@ -51,6 +58,8 @@ void putSide(std::vector<uint8_t>& out, const Recipe& recipe, const PlaceSounds&
     out.push_back(byteOf(recipe.high / kShelfStep + 128.0f));
     out.push_back(byteOf(recipe.lift / kShelfStep + 128.0f));
     out.push_back(byteOf(recipe.sung * 255.0f));
+    out.push_back(byteOf(recipe.topMiddle / kShelfStep + 128.0f));
+    out.push_back(byteOf(recipe.topEar / kShelfStep + 128.0f));
     for (const auto& place : sounds) {
         for (const PlaceSound& sound : place) {
             out.push_back(byteOf(sound.lean * 127.0f + 128.0f));
@@ -70,6 +79,8 @@ void getSide(const uint8_t* data, Recipe& recipe, PlaceSounds& sounds) {
     recipe.high = (static_cast<float>(data[6]) - 128.0f) * kShelfStep;
     recipe.lift = (static_cast<float>(data[7]) - 128.0f) * kShelfStep;
     recipe.sung = static_cast<float>(data[8]) / 255.0f;
+    recipe.topMiddle = (static_cast<float>(data[9]) - 128.0f) * kShelfStep;
+    recipe.topEar = (static_cast<float>(data[10]) - 128.0f) * kShelfStep;
     data += kRecipeSize;
     for (auto& place : sounds) {
         for (PlaceSound& sound : place) {
@@ -154,6 +165,22 @@ private:
 };
 
 } // namespace
+
+Balance balanceOf(float more, float sung) {
+    const float apart = std::pow(10.0f, more / 20.0f);
+    const float most = std::pow(10.0f, kMostBacking / 20.0f);
+    const float backing = 1.0f / std::sqrt(sung * apart * apart + 1.0f - sung);
+    return backing <= most ? Balance{apart * backing, backing} : Balance{std::sqrt((1.0f - (1.0f - sung) * most * most) / sung), most};
+}
+
+float calmAt(double hz, float lift) {
+    return std::max(0.0f, lift) / 2.0f * static_cast<float>(std::clamp((hz - kCalmFrom) / (kCalmFull - kCalmFrom), 0.0, 1.0));
+}
+
+float centredAt(double hz) {
+    const double ratio = hz / kCentredFrom;
+    return static_cast<float>(1.0 - 1.0 / (1.0 + ratio * ratio * ratio * ratio));
+}
 
 std::vector<uint8_t> Scene::encode() const {
     if (middle.empty() || around.size() != middle.size() || behind.size() != middle.size() || loud.size() != middle.size() * kFramesPerCell ||

@@ -45,13 +45,34 @@ struct Recipe {
     float lift = 0.0f;
     /** 整首歌里人声占多少响度，0 到 1；抬人声、压伴奏时靠它保持整首一样响 */
     float sung = 0.0f;
+    /**
+     * 按默认设置拆开摆，最响的地方到多少 dB，0 是满：正中那个声道，和所有声音合到一只耳朵以后
+     *
+     * 播放时照它从头到尾统一留出余量，不靠限幅器一下一下地压，不然高潮会发破、刺耳
+     */
+    float topMiddle = kQuiet;
+    float topEar = kQuiet;
     /** 其余两处有多少照原曲直接送两只耳朵，0 到 1。本来就宽的歌全都换位置，反而没有原曲开阔 */
     float near = 0.0f;
     /** 自动时左右原样铺开：乐器本来就宽，拆开再摆没有好处，或者几乎没有乐器可摆 */
     bool plain = false;
 
     static constexpr float kNoRoom = -40.0f;
+    /** 顶到这里或者更低的，不用留余量 */
+    static constexpr float kQuiet = -12.0f;
 };
+
+/** 人声比伴奏多加 more dB、整首还一样响时，两边各乘多少。sung 是人声占多少响度 */
+struct Balance {
+    float voice, backing;
+};
+Balance balanceOf(float more, float sung);
+/** 自动抬人声时，这个频率少抬多少 dB：2.5 kHz 以上最容易刺耳，只抬一半 */
+float calmAt(double hz, float lift);
+/** 只抬人声，这以下多半是贝斯 */
+constexpr double kLiftFrom = 150.0;
+/** 正中的声音在这个频率有多少进中置，剩下的放在前面两侧：低音听不出方向，不用挤到一个音箱里 */
+float centredAt(double hz);
 
 /** 一处声音在一个频段里，整首歌加起来的左右关系，都除以总能量 */
 struct PlaceSound {

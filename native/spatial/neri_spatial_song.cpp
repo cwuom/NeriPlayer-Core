@@ -67,6 +67,9 @@ SpatialSong::SpatialSong(double sampleRate) : sampleRate_(sampleRate), size_(win
         re_[side].resize(window_.size() / 2 + 1);
         im_[side].resize(re_[side].size());
     }
+    const auto hop = static_cast<size_t>(std::ceil(1024.0 * sampleRate / 44100.0));
+    peakFrom_ = (window_.size() - hop) / 2;
+    peakTo_ = peakFrom_ + hop;
     fine_ = pool(inputEdges(), size_, sampleRate);
     coarse_ = pool({fineEdges().begin(), fineEdges().end()}, size_, sampleRate);
     // 窗口比 93 毫秒长一点时，第一格要从歌开始以前取起
@@ -110,6 +113,11 @@ void SpatialSong::transform() {
     auto &cell = halves_[half];
     for (auto &row : cell) row.fill(0.0f);
     if (half == 0) half_ = {};
+    const auto *left = input_[0].data() + from, *right = input_[1].data() + from;
+    for (size_t i = peakFrom_; i < peakTo_; ++i) {
+        half_.middle = std::max(half_.middle, std::fabs(left[i] + right[i]) * 0.70710678f);
+        half_.side = std::max({half_.side, std::fabs(left[i]), std::fabs(right[i])});
+    }
     std::vector<float> &ll = re_[0];
     const auto power = [&](int bin) {
         const float lr = ll[bin], li = im_[0][bin], rr = re_[1][bin], ri = im_[1][bin];

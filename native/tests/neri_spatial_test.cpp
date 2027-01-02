@@ -149,6 +149,7 @@ Scene sceneOf(const SpatialSong& song, const std::vector<float>& shares) {
 Scene onlyPlaces(Scene scene) {
     scene.recipe.plain = false;
     scene.recipe.low = scene.recipe.high = scene.recipe.lift = 0.0f;
+    scene.recipe.topMiddle = scene.recipe.topEar = Recipe::kQuiet;
     return scene;
 }
 
@@ -233,6 +234,8 @@ Scene randomScene(Random& random, int cells) {
     scene.recipe.room = static_cast<float>(random.next() % 160u) * -0.25f;
     scene.recipe.lift = (static_cast<float>(random.next() % 121u) - 60.0f) * 0.1f;
     scene.recipe.sung = static_cast<float>(random.next() % 256u) / 255.0f;
+    scene.recipe.topMiddle = (static_cast<float>(random.next() % 200u) - 100.0f) * 0.1f;
+    scene.recipe.topEar = (static_cast<float>(random.next() % 200u) - 100.0f) * 0.1f;
     scene.recipe.plain = random.next() % 2u == 0;
     scene.recipe.low = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
     scene.recipe.high = static_cast<float>(random.next() % 30u) * 0.1f - 1.5f;
@@ -272,6 +275,8 @@ bool testMapRoundTrip() {
     CHECK(std::fabs(map->recipe().room - scene.recipe.room) < 0.001f);
     CHECK(std::fabs(map->recipe().lift - scene.recipe.lift) < 0.001f);
     CHECK(std::fabs(map->recipe().sung - scene.recipe.sung) < 0.001f);
+    CHECK(std::fabs(map->recipe().topMiddle - scene.recipe.topMiddle) < 0.001f);
+    CHECK(std::fabs(map->recipe().topEar - scene.recipe.topEar) < 0.001f);
     CHECK(std::fabs(map->recipe().near - scene.recipe.near) < 0.003f);
     for (int place = 0; place < kPlaces; ++place) {
         for (int group = 0; group < kGroups; ++group) {
@@ -722,29 +727,58 @@ bool testVoiceAndBackingAreBalanced() {
     const auto frames = static_cast<size_t>(rate * 24);
     const auto song = listen(add(middleVoice(frames, rate), wideBacking(frames, rate)), rate);
     const auto mixOf = [](float voice) { return Mix{voice, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f - voice}; };
+    // 前面 count 个频带全是人声，其余全是伴奏：一点都不含糊
+    const auto clear = [&](int count) {
+        std::vector<float> shares = evenShares(*song, kOnlyOther);
+        constexpr size_t kRow = static_cast<size_t>(kStems) * kFineBands;
+        for (size_t row = 0; row < shares.size(); row += kRow) {
+            for (size_t band = 0; band < static_cast<size_t>(count); ++band) {
+                shares[row + 5 * kFineBands + band] = 0.0f;
+                shares[row + band] = 1.0f;
+            }
+        }
+        return shares;
+    };
+    const auto wanted = [](const Recipe& recipe) { return 2.0f - 10.0f * std::log10(recipe.sung / (1.0f - recipe.sung)); };
+    float least = 0.0f;
+    float most = 0.0f;
+    for (int count = 4; count < kFineBands; count += 4) {
+        const Recipe recipe = sceneOf(*song, clear(count)).recipe;
+        if (recipe.sung < 0.12f) {
+            continue;
+        }
+        CHECK(std::fabs(recipe.lift - std::clamp(wanted(recipe), -6.0f, 3.0f)) < 0.05f);
+        least = std::min(least, recipe.lift);
+        most = std::max(most, recipe.lift);
+    }
+    CHECK(least == -6.0f && most == 3.0f);
+
+    // 每个频带都说人声占一点，就是没有把握：占一半以下的一点不抬，越有把握抬得越多
     const auto balanceFor = [&](float voice) {
         const Scene scene = sceneOf(*song, evenShares(*song, mixOf(voice)));
         return std::fabs(scene.recipe.sung - voice) < 0.01f ? scene.recipe.lift : 99.0f;
     };
     CHECK(balanceFor(0.0f) == 0.0f);
-    CHECK(balanceFor(0.05f) == 0.0f);
-    CHECK(balanceFor(0.12f) == 6.0f);
-    CHECK(std::fabs(balanceFor(0.4f) - 3.76f) < 0.2f);
-    // 正好比伴奏大 2 dB 的不动
-    CHECK(std::fabs(balanceFor(0.613f)) < 0.05f);
+    CHECK(balanceFor(0.3f) == 0.0f);
+    CHECK(balanceFor(0.5f) == 0.0f);
+    CHECK(balanceFor(0.56f) > 0.1f && balanceFor(0.56f) < 0.3f);
     CHECK(std::fabs(balanceFor(0.8f) + 4.0f) < 0.2f);
     CHECK(balanceFor(0.97f) == -6.0f);
 
     // 伴奏一段厚一段薄、后面没有人唱：还是一个值，只看有人唱的地方
-    std::vector<float> shares = evenShares(*song, mixOf(0.3f));
+    const int half = kFineBands / 3;
+    const Recipe few = sceneOf(*song, clear(half)).recipe;
+    const Recipe many = sceneOf(*song, clear(2 * half)).recipe;
+    std::vector<float> shares = clear(half);
     const size_t third = shares.size() / 3 / (kStems * kFineBands) * (kStems * kFineBands);
-    const std::vector<float> thin = evenShares(*song, mixOf(0.7f));
+    const std::vector<float> thin = clear(2 * half);
     const std::vector<float> none = evenShares(*song, mixOf(0.0f));
     std::copy(thin.begin() + static_cast<ptrdiff_t>(third), thin.begin() + static_cast<ptrdiff_t>(2 * third), shares.begin() + static_cast<ptrdiff_t>(third));
     std::copy(none.begin() + static_cast<ptrdiff_t>(2 * third), none.end(), shares.begin() + static_cast<ptrdiff_t>(2 * third));
     const Scene scene = sceneOf(*song, shares);
-    CHECK(std::fabs(scene.recipe.lift - 2.0f) < 0.3f);
-    CHECK(std::fabs(scene.recipe.sung - 1.0f / 3.0f) < 0.03f);
+    const float both = (few.sung + many.sung) / 2.0f;
+    CHECK(std::fabs(scene.recipe.sung - both * 2.0f / 3.0f) < 0.02f);
+    CHECK(std::fabs(scene.recipe.lift - std::clamp(2.0f - 10.0f * std::log10(both / (1.0f - both)), -6.0f, 3.0f)) < 0.2f);
     return true;
 }
 
@@ -889,7 +923,7 @@ bool testOddToneIsPulledBack() {
     const Recipe harsh = recipe(1.0, 0.0);
     CHECK(harsh.low == 0.0f && harsh.high == -1.5f);
     CHECK(recipe(12.0, -40.0).low == -1.5f);
-    CHECK(recipe(12.0, -40.0).high == 1.5f);
+    CHECK(recipe(12.0, -40.0).high == 0.75f);
     return true;
 }
 
@@ -1782,6 +1816,109 @@ bool testLoudSongNeverClips() {
     return true;
 }
 
+/** 响的歌从头到尾留一样多的余量，不靠限幅器一下一下地压；自己调高了低音也一样 */
+bool testLoudSongKeepsRoom() {
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 8);
+    const auto songAt = [&](float gain) {
+        Stereo song = add(middleVoice(frames, rate), wideBacking(frames, rate));
+        for (auto& channel : song) {
+            for (float& value : channel) {
+                value = std::clamp(value * gain, -1.0f, 1.0f);
+            }
+        }
+        return song;
+    };
+    const Stereo loud = songAt(6.0f);
+    const Stereo soft = songAt(0.3f);
+    for (const Room room : {Room::kFromSystem, Room::kOwn}) {
+        for (const float low : {0.0f, 6.0f}) {
+            const auto render = [&](const Stereo& song) {
+                SpatialRenderer renderer(mapOf(song, kHalfVoice), rate, 1024, room);
+                Taste taste;
+                taste.low = low;
+                renderer.season(taste);
+                renderer.start(0.0);
+                const auto out = renderAll(renderer, song);
+                float peak = 0.0f;
+                for (const float value : out) {
+                    peak = std::max(peak, std::fabs(value));
+                }
+                return std::pair{renderer.lowestGain(), peak};
+            };
+            CHECK(render(loud).first > 0.85f);
+            CHECK(render(loud).second > 0.45f);
+            CHECK(render(soft).first == 1.0f);
+        }
+    }
+    return true;
+}
+
+/** 采样率再高，限幅器收和放的快慢也一样 */
+bool testLimiterKeepsItsPace() {
+    for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0}) {
+        SpatialLimiter limiter(rate);
+        std::array<float, SpatialLimiter::kAhead + 1> peaks{};
+        peaks.back() = 2.0f;
+        const double step = limiter.step() / rate;
+        CHECK(step > 0.0012 && step < 0.0016);
+        float before = 1.0f;
+        for (int i = 0; i < SpatialLimiter::kAhead; ++i) {
+            const float now = limiter.next(peaks.data());
+            // 一步一步走下去，不会在最后一下猛收
+            CHECK(now < before && before - now < 0.09f);
+            before = now;
+            std::rotate(peaks.begin(), peaks.begin() + 1, peaks.end());
+        }
+        peaks.fill(0.0f);
+        for (int i = 0; i < static_cast<int>(0.4 / step); ++i) {
+            before = limiter.next(peaks.data());
+        }
+        CHECK(std::fabs(before - (1.0f - (1.0f - SpatialLimiter::kCeiling / 2.0f) / std::exp(1.0f))) < 0.02f);
+    }
+    return true;
+}
+
+/** 自动抬人声时，2.5 kHz 以上只抬一半，不然高音刺耳；压的时候一样多，自己调的也不打折 */
+bool testLiftStaysCalm() {
+    CHECK(calmAt(1000.0, 3.0f) == 0.0f);
+    CHECK(calmAt(2500.0, 3.0f) == 1.5f && calmAt(9000.0, 3.0f) == 1.5f);
+    CHECK(calmAt(4000.0, -3.0f) == 0.0f);
+    const double rate = 44100.0;
+    const auto frames = static_cast<size_t>(rate * 4);
+    Stereo in = silence(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        const double t = 2.0 * kPi * static_cast<double>(i) / rate;
+        in[0][i] = in[1][i] = static_cast<float>(0.1 * std::sin(1000.0 * t) + 0.1 * std::sin(4000.0 * t));
+    }
+    const auto song = listen(in, rate);
+    Scene scene = onlyPlaces(sceneOf(*song, evenShares(*song, kOnlyVoice)));
+    scene.recipe.sung = 0.0f;
+    const auto apart = [&](float lift, float own) {
+        scene.recipe.lift = lift;
+        SpatialRenderer renderer(decode(scene), rate, 1024, Room::kOwn);
+        Taste taste;
+        taste.voice = own;
+        taste.room = 0.0f;
+        renderer.season(taste);
+        renderer.start(0.0);
+        const auto out = renderAll(renderer, in);
+        std::array<double, 2> tones{};
+        for (size_t tone = 0; tone < 2; ++tone) {
+            std::complex<double> sum = 0.0;
+            for (size_t i = frames / 2; i < frames / 2 + 44100; ++i) {
+                sum += static_cast<double>(out[i * 2]) * std::polar(1.0, -2.0 * kPi * (tone == 0 ? 1000.0 : 4000.0) * static_cast<double>(i) / rate);
+            }
+            tones[tone] = 10.0 * std::log10(std::norm(sum));
+        }
+        return tones[0] - tones[1];
+    };
+    CHECK(std::fabs(apart(3.0f, 0.0f) - apart(0.0f, 0.0f) - 1.5) < 0.1);
+    CHECK(std::fabs(apart(-3.0f, 0.0f) - apart(0.0f, 0.0f)) < 0.1);
+    CHECK(std::fabs(apart(0.0f, 3.0f) - apart(0.0f, 0.0f)) < 0.1);
+    return true;
+}
+
 bool testFindsTheTimeShift() {
     const double rate = 44100.0;
     const auto frames = static_cast<size_t>(rate * 12);
@@ -2044,6 +2181,9 @@ int main(int argc, char** argv) {
         {"broken samples act like silence", testBrokenSamplesActLikeSilence},
         {"odd inputs stay harmless", testOddInputsStayHarmless},
         {"loud song never clips", testLoudSongNeverClips},
+        {"loud song keeps room", testLoudSongKeepsRoom},
+        {"limiter keeps its pace", testLimiterKeepsItsPace},
+        {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},
         {"finds the farthest shift", testFindsTheFarthestShift},
         {"length limit is shared", testLengthLimitIsShared},

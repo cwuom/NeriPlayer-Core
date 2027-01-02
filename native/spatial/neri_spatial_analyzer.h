@@ -61,8 +61,21 @@ private:
     std::array<Groups, kPlaces> sums_{};
     /** 每个频带放到四周的那一份，低音不放 */
     std::array<float, kFineBands> high_{};
+    /** 一格里的能量和波形有多高，用来算拆开摆会顶到多高 */
+    struct Top {
+        /** 进中置的人声和低音，照左右合成一个声道算；整格全部合起来是 together */
+        float voice = 0.0f, bass = 0.0f, together = 0.0f;
+        /** 到耳边的人声、低音和其余声音；整格全部是 all */
+        float sung = 0.0f, deep = 0.0f, rest = 0.0f, all = 0.0f;
+        float middle = 0.0f, side = 0.0f;
+    };
+    /** 整首收完以后，算拆开摆会顶到多高 */
+    void findTops();
+    std::vector<Top> tops_;
     /** 每一格的人声和其余声音听起来各有多响，按能量 */
     std::vector<float> voice_, rest_;
+    /** 每一格认出来的人声有多大把握，已经乘过它有多响 */
+    std::vector<float> sure_;
     std::array<double, kFineBands> energy_{};
     /** 分块存：整首都要留到最后，连成一片的话扩容时会占两三倍 */
     std::deque<Moment> moments_;
