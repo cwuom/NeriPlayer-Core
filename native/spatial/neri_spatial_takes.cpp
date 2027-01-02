@@ -1,7 +1,6 @@
 #include "spatial/neri_spatial_takes.h"
 
 #include "lyricalign/neri_lyricalign_resampler.h"
-#include "spatial/neri_spatial_renderer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -83,15 +82,13 @@ struct Rendered {
     bool untouched;
 };
 
-Rendered render(const std::shared_ptr<const SpatialMap>& map, const std::array<std::vector<float>, 2>& in, double songSeconds, bool room, float gain) {
-    Taste taste;
-    taste.way = Taste::Way::kPlaced;
-    taste.calibrate = false;
-    taste.room = room ? taste.room : 0.0f;
+using Sides = std::array<std::vector<float>, 2>;
+
+Rendered render(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste, float gain) {
     SpatialRenderer renderer(map, kTakeRate, kBlock, Room::kOwn);
     renderer.season(taste);
     renderer.start(songSeconds);
-    std::array<std::vector<float>, 2> quiet = in;
+    Sides quiet = in;
     for (auto& side : quiet) {
         for (float& value : side) {
             value *= gain;
@@ -118,6 +115,55 @@ Rendered render(const std::shared_ptr<const SpatialMap>& map, const std::array<s
     out.untouched = renderer.lowestGain() >= 1.0f;
     return out;
 }
+
+/** 放轻到限幅器不动为止 */
+std::vector<float> renderUntouched(const std::shared_ptr<const SpatialMap>& map, const Sides& in, double songSeconds, const Taste& taste) {
+    Rendered rendered{{}, false};
+    float gain = kQuiet;
+    for (int attempt = 0; attempt < kTries && !rendered.untouched; ++attempt, gain /= 2.0f) {
+        rendered = render(map, in, songSeconds, taste, gain);
+    }
+    return std::move(rendered.sound);
+}
+
+/** 两个声道都换成 kTakeRate；不能用，或者只有热身那 skipped 帧时为空 */
+std::optional<Sides> sidesOf(const std::shared_ptr<const SpatialMap>& map, const float* stereo, int frames, int sampleRate, size_t skipped) {
+    if (map == nullptr || map->cells() == 0 || stereo == nullptr || frames <= 0) {
+        return std::nullopt;
+    }
+    Sides in{resampled(stereo, frames, 0, sampleRate), resampled(stereo, frames, 1, sampleRate)};
+    if (in[0].size() <= skipped) {
+        return std::nullopt;
+    }
+    return in;
+}
+
+/** 都去掉热身的 skipped 帧，再放到一样响：不超过 highest，也不超过起伏最大的那一份能放到的。没有声音时返回假 */
+bool level(std::vector<std::vector<float>>& sounds, size_t skipped, double highest) {
+    std::vector<double> loudness;
+    double target = highest;
+    for (auto& sound : sounds) {
+        sound.erase(sound.begin(), sound.begin() + static_cast<ptrdiff_t>(skipped * 2));
+        float peak = 0.0f;
+        for (const float value : sound) {
+            peak = std::max(peak, std::fabs(value));
+        }
+        // 先都放大到最响再量：太轻的段落不算进响度，各份放得不一样轻，漏掉的就不一样多
+        scale(sound, peak > 0.0f ? kHighest / peak : 1.0);
+        const auto measured = integratedLoudness(sound, kTakeRate);
+        if (!measured) {
+            return false;
+        }
+        loudness.push_back(*measured);
+        target = std::min(target, *measured);
+    }
+    for (size_t i = 0; i < sounds.size(); ++i) {
+        scale(sounds[i], std::pow(10.0, (target - loudness[i]) / 20.0));
+    }
+    return true;
+}
+
+size_t framesOf(double seconds) { return static_cast<size_t>(std::lround(std::max(seconds, 0.0) * kTakeRate)); }
 
 } // namespace
 
@@ -160,49 +206,45 @@ std::optional<double> integratedLoudness(const std::vector<float>& stereo, int s
 }
 
 std::optional<Takes> makeTakes(const std::shared_ptr<const SpatialMap>& map, const float* stereo, int frames, int sampleRate, double songSeconds, double lead) {
-    if (map == nullptr || map->cells() == 0 || stereo == nullptr || frames <= 0 || lead < 0.0) {
+    const size_t skipped = framesOf(lead);
+    const auto in = lead < 0.0 ? std::nullopt : sidesOf(map, stereo, frames, sampleRate, skipped);
+    if (!in) {
         return std::nullopt;
     }
-    const std::array<std::vector<float>, 2> in{resampled(stereo, frames, 0, sampleRate), resampled(stereo, frames, 1, sampleRate)};
-    const auto skipped = static_cast<size_t>(std::lround(lead * kTakeRate));
-    if (in[0].size() <= skipped) {
+    std::vector<std::vector<float>> sounds(kTakes);
+    for (size_t i = 0; i < (*in)[0].size(); ++i) {
+        sounds[kOriginalTake].push_back((*in)[0][i]);
+        sounds[kOriginalTake].push_back((*in)[1][i]);
+    }
+    Taste taste;
+    taste.way = Taste::Way::kPlaced;
+    taste.calibrate = false;
+    sounds[kRoomTake] = renderUntouched(map, *in, songSeconds, taste);
+    taste.room = 0.0f;
+    sounds[kPlacedTake] = renderUntouched(map, *in, songSeconds, taste);
+    if (!level(sounds, skipped, 0.0)) {
         return std::nullopt;
     }
     Takes takes;
-    for (size_t i = 0; i < in[0].size(); ++i) {
-        takes[kOriginalTake].push_back(in[0][i]);
-        takes[kOriginalTake].push_back(in[1][i]);
-    }
-    for (const Take take : {kPlacedTake, kRoomTake}) {
-        Rendered rendered{{}, false};
-        float gain = kQuiet;
-        for (int attempt = 0; attempt < kTries && !rendered.untouched; ++attempt, gain /= 2.0f) {
-            rendered = render(map, in, songSeconds, take == kRoomTake, gain);
-        }
-        takes[take] = std::move(rendered.sound);
-    }
-    std::array<double, kTakes> loudness{};
-    double target = 0.0;
-    for (size_t take = 0; take < takes.size(); ++take) {
-        auto& sound = takes[take];
-        sound.erase(sound.begin(), sound.begin() + static_cast<ptrdiff_t>(skipped * 2));
-        float peak = 0.0f;
-        for (const float value : sound) {
-            peak = std::max(peak, std::fabs(value));
-        }
-        // 先都放大到最响再量：太轻的段落不算进响度，各份放得不一样轻，漏掉的就不一样多
-        scale(sound, peak > 0.0f ? kHighest / peak : 1.0);
-        const auto measured = integratedLoudness(sound, kTakeRate);
-        if (!measured) {
-            return std::nullopt;
-        }
-        loudness[take] = *measured;
-        target = std::min(target, loudness[take]);
-    }
-    for (size_t take = 0; take < takes.size(); ++take) {
-        scale(takes[take], std::pow(10.0, (target - loudness[take]) / 20.0));
-    }
+    std::move(sounds.begin(), sounds.end(), takes.begin());
     return takes;
+}
+
+std::optional<std::vector<std::vector<float>>> makeTasted(const std::shared_ptr<const SpatialMap>& map, const float* stereo, int frames, int sampleRate, double songSeconds, double lead,
+                                                          const std::vector<Taste>& tastes) {
+    const size_t skipped = framesOf(lead);
+    const auto in = lead < 0.0 ? std::nullopt : sidesOf(map, stereo, frames, sampleRate, skipped);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::vector<std::vector<float>> sounds;
+    for (const Taste& taste : tastes) {
+        sounds.push_back(renderUntouched(map, *in, songSeconds, taste));
+    }
+    if (!level(sounds, skipped, kListeningLoudness)) {
+        return std::nullopt;
+    }
+    return sounds;
 }
 
 std::vector<uint8_t> wavOf(const std::vector<float>& stereo, int sampleRate) {

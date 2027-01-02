@@ -2,6 +2,7 @@
 #include "spatial/neri_spatial_coder.h"
 #include "spatial/neri_spatial_head.h"
 #include "spatial/neri_spatial_renderer.h"
+#include "spatial/neri_spatial_sample.h"
 #include "spatial/neri_spatial_takes.h"
 
 #include <algorithm>
@@ -2447,6 +2448,48 @@ bool testTakesOfEveryRateLineUp() {
     return true;
 }
 
+/** 用歌盲听时，同一段按每套调整各渲染一份：确实不一样，但一样长、一样响、对得上同一时刻，也不会放破 */
+bool testTastedExcerptsDifferOnlyInTaste() {
+    const Stereo in = add(middleVoice(48000 * 5, 48000.0), wideBacking(48000 * 5, 48000.0));
+    const auto sound = interleaved(in);
+    const int frames = static_cast<int>(in[0].size());
+    const auto map = mapOf(in, kHalfVoice);
+    Taste changed;
+    changed.low = 4.0f;
+    changed.room = 1.8f;
+    const auto both = makeTasted(map, sound.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed, Taste{}});
+    CHECK(both.has_value() && both->size() == 3);
+    for (const auto& one : *both) {
+        CHECK(one.size() == static_cast<size_t>(48000 * 4) * 2);
+        CHECK(std::fabs(*integratedLoudness(one, kTakeRate) - kListeningLoudness) < 0.05);
+    }
+    CHECK((*both)[0] == (*both)[2]);
+    double difference = 0.0;
+    double whole = 0.0;
+    for (size_t i = 0; i < (*both)[0].size(); ++i) {
+        difference += std::pow((*both)[0][i] - (*both)[1][i], 2.0);
+        whole += std::pow((*both)[0][i], 2.0);
+    }
+    CHECK(10.0 * std::log10(difference / whole) > -20.0);
+    // 大部分时间很轻、只有几下很响的，放到一样响会破，就都轻一些
+    auto peaky = sound;
+    for (size_t i = 0; i < peaky.size(); ++i) {
+        peaky[i] *= i / 2 % 48000 < 240 ? 1.0f : 0.02f;
+    }
+    const auto softer = makeTasted(map, peaky.data(), frames, 48000, 0.0, 1.0, {Taste{}, changed});
+    CHECK(softer.has_value());
+    CHECK(std::fabs(*integratedLoudness((*softer)[0], kTakeRate) - *integratedLoudness((*softer)[1], kTakeRate)) < 0.05);
+    CHECK(*integratedLoudness((*softer)[0], kTakeRate) < kListeningLoudness);
+    for (const auto& one : *softer) {
+        CHECK(std::all_of(one.begin(), one.end(), [](float value) { return std::fabs(value) < 0.9f; }));
+    }
+    CHECK(!makeTasted(nullptr, sound.data(), frames, 48000, 0.0, 0.0, {Taste{}}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, 9.0, {Taste{}}));
+    CHECK(!makeTasted(map, sound.data(), frames, 48000, 0.0, -1.0, {Taste{}}));
+    CHECK(!makeTasted(map, std::vector<float>(sound.size()).data(), frames, 48000, 0.0, 0.0, {Taste{}}));
+    return true;
+}
+
 /** BS.1770 自己给的校准点：左右两边都是 −23 dBFS 的 997 Hz 正弦，就是 −23 LUFS；中间的静音不算进去 */
 bool testLoudnessFollowsTheStandard() {
     for (const int rate : {44100, 48000, 96000}) {
@@ -2521,6 +2564,84 @@ bool testOwnRenderingIsAsLoudAsTheSong() {
         CHECK(std::fabs(loudness([&](size_t i, size_t ear) { return steady[i * 2 + ear]; }, from, to) - loudness(original, from, to)) < 0.8);
         CHECK(std::fabs(loudness([&](size_t i, size_t ear) { return out[i * 2 + ear]; }, from, to) - loudness(original, from, to)) < 0.8);
     }
+    return true;
+}
+
+/** 两段一样长的声音差多少 dB，0 是和第一段一样响 */
+double differenceOf(const std::vector<float>& a, const std::vector<float>& b) {
+    double apart = 0.0;
+    double whole = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        apart += std::pow(static_cast<double>(a[i]) - b[i], 2.0);
+        whole += std::pow(static_cast<double>(a[i]), 2.0);
+    }
+    return 10.0 * std::log10(apart / whole);
+}
+
+/** 怎么设置都一样响、不破音，循环起来接得上 */
+bool testSamplesAreEvenAndSeamless() {
+    Taste strong;
+    strong.room = strong.open = strong.behind = strong.shape = 2.0f;
+    strong.head = 1.15f;
+    strong.ear = 1.25f;
+    strong.low = strong.high = 6.0f;
+    for (int which = 0; which < kSamples; ++which) {
+        for (const Taste& taste : {Taste{}, strong}) {
+            for (const bool squeezed : {false, true}) {
+                const auto sound = sampleOf(static_cast<Sample>(which), taste, squeezed);
+                CHECK(sound.size() == static_cast<size_t>(kSampleFrames) * 2);
+                CHECK(std::fabs(*integratedLoudness(sound, kSampleRate) + 20.0) < 0.1);
+                float peak = 0.0f;
+                float step = 0.0f;
+                for (size_t i = 0; i < sound.size(); ++i) {
+                    peak = std::max(peak, std::fabs(sound[i]));
+                    step = i < 2 ? step : std::max(step, std::fabs(sound[i] - sound[i - 2]));
+                }
+                CHECK(peak < 1.0f);
+                CHECK(std::fabs(sound[0] - sound[sound.size() - 2]) < step && std::fabs(sound[1] - sound[sound.size() - 1]) < step);
+                CHECK(!squeezed || (sound[2000] == sound[2001] && sound[90000] == sound[90001]));
+            }
+        }
+    }
+    CHECK(sampleOf(Sample::kTurning, strong, false) == sampleOf(Sample::kTurning, strong, false));
+    return true;
+}
+
+/** 每道题都要听得出差别：换了要考的那一项，声音就明显不一样 */
+bool testEachSampleShowsItsTopic() {
+    struct Topic {
+        Sample which;
+        float Taste::*part;
+        float less, more;
+        double least;
+    };
+    for (const Topic& topic : {
+             Topic{Sample::kSpread, &Taste::room, 0.2f, 1.8f, -12.0},
+             {Sample::kSpread, &Taste::open, 0.2f, 1.8f, -7.0},
+             {Sample::kSpread, &Taste::behind, 0.2f, 1.8f, -18.0},
+             {Sample::kKnocks, &Taste::head, 0.88f, 1.12f, -19.0},
+             {Sample::kShakers, &Taste::ear, 0.87f, 1.15f, -20.0},
+             {Sample::kShakers, &Taste::shape, 0.2f, 1.8f, -17.0},
+             {Sample::kTurning, &Taste::head, 0.88f, 1.12f, -22.0},
+             {Sample::kTurning, &Taste::shape, 0.2f, 1.8f, -22.0},
+             {Sample::kBeat, &Taste::low, -3.0f, 3.0f, -14.0},
+             {Sample::kBeat, &Taste::high, -3.0f, 3.0f, -16.0},
+         }) {
+        Taste less;
+        Taste more;
+        less.*topic.part = topic.less;
+        more.*topic.part = topic.more;
+        CHECK(differenceOf(sampleOf(topic.which, less, false), sampleOf(topic.which, more, false)) > topic.least);
+    }
+    return true;
+}
+
+/** 选了原样铺开、关了校准的人，听到的也是拆开摆的 */
+bool testSamplesAreAlwaysPlaced() {
+    Taste plain;
+    plain.way = Taste::Way::kPlain;
+    plain.calibrate = false;
+    CHECK(sampleOf(Sample::kSpread, plain, false) == sampleOf(Sample::kSpread, Taste{}, false));
     return true;
 }
 
@@ -2846,6 +2967,10 @@ int main(int argc, char** argv) {
         {"takes of every rate line up", testTakesOfEveryRateLineUp},
         {"loudness follows the standard", testLoudnessFollowsTheStandard},
         {"takes are written as wav", testTakesAreWrittenAsWav},
+        {"samples are even and seamless", testSamplesAreEvenAndSeamless},
+        {"each sample shows its topic", testEachSampleShowsItsTopic},
+        {"samples are always placed", testSamplesAreAlwaysPlaced},
+        {"tasted excerpts differ only in taste", testTastedExcerptsDifferOnlyInTaste},
         {"lift stays calm", testLiftStaysCalm},
         {"finds the time shift", testFindsTheTimeShift},
         {"finds the farthest shift", testFindsTheFarthestShift},
