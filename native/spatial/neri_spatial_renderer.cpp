@@ -375,7 +375,7 @@ void SpatialRenderer::season(const Taste& taste) {
     }
 }
 
-void SpatialRenderer::hear(const MeasuredEars& ears) {
+void SpatialRenderer::hear(const std::optional<MeasuredEars>& ears) {
     if (direct_) {
         return;
     }

@@ -161,8 +161,8 @@ public:
     int channels() const { return direct_ ? kEars : kChannels; }
     /** 换一套个人设置，从下一小段开始生效，不会断音。和 push 在同一条线上调用 */
     void season(const Taste& taste);
-    /** 交给系统渲染时，按量出来的音色补，不再用苹果的；自己渲染时用不上。和 push 在同一条线上调用，不分配内存 */
-    void hear(const MeasuredEars& ears);
+    /** 交给系统渲染时，按量出来的音色补；给空的就换回苹果的。自己渲染时用不上。和 push 在同一条线上调用，不分配内存 */
+    void hear(const std::optional<MeasuredEars>& ears);
     /** 多喂这么多，以后每喂 n 帧就一定取得到 n 帧；限幅器凑满一步才出声，所以要多算一步 */
     int latency() const { return size_ + limiter_.step() * (SpatialLimiter::kAhead + 1); }
 

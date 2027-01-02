@@ -1777,7 +1777,7 @@ bool testMeasuredEarsShapeTheVoice() {
     const auto levels = [&](const std::function<float(double)>& middle, float tone) {
         SpatialRenderer renderer(map, rate, 1024, Room::kFromSystem);
         const auto values = madeUpEars(1000.0, middle);
-        renderer.hear(*measuredEars(values.data(), values.size()));
+        renderer.hear(measuredEars(values.data(), values.size()));
         Taste taste;
         taste.tone = tone;
         renderer.season(taste);
@@ -1835,9 +1835,15 @@ bool testMeasuredEarsAreForTheSystem() {
         SpatialRenderer usual(map, rate, 1024, room);
         SpatialRenderer told(map, rate, 1024, room);
         const long before = allocations.load();
-        told.hear(*ears);
+        told.hear(ears);
         CHECK(allocations.load() == before);
         CHECK((renderAll(usual, in) == renderAll(told, in)) == (room == Room::kOwn));
+        // 换回没校准过的耳机，就和从来没量过一样
+        SpatialRenderer forgot(map, rate, 1024, room);
+        SpatialRenderer fresh(map, rate, 1024, room);
+        forgot.hear(ears);
+        forgot.hear(std::nullopt);
+        CHECK(renderAll(fresh, in) == renderAll(forgot, in));
     }
     return true;
 }
