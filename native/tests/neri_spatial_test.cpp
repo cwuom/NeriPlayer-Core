@@ -1937,10 +1937,13 @@ bool testMoreOfOneSoundHardlyLowersTheRest() {
     constexpr Mix kFewDrums{0.9f, 0.1f};
     const Recipe few = risesOf(kFewDrums);
     const Recipe only = risesOf(kOnlyDrums);
-    CHECK(few.earRises[kDrumsStrength] < 1.0f && few.middleRises[kDrumsStrength] == 0.0f);
+    // 本来就没有的声音，加大也不会更响；编译器安排计算的顺序不同，最后几位可能不一样
+    constexpr float kNothing = 0.001f;
+    CHECK(few.earRises[kDrumsStrength] < 1.0f && few.middleRises[kDrumsStrength] < kNothing);
     CHECK(few.earRises[kVoiceStrength] > 5.0f && few.middleRises[kVoiceStrength] > 5.0f);
-    CHECK(few.earRises[kOthersStrength] == 0.0f && few.earRises[kBassStrength] < 0.3f);
-    CHECK(std::fabs(only.earRises[kDrumsStrength] - kRiseStep) < 0.05f && only.earRises[kVoiceStrength] == 0.0f);
+    CHECK(few.earRises[kOthersStrength] < kNothing);
+    CHECK(few.earRises[kBassStrength] < 0.3f);
+    CHECK(std::fabs(only.earRises[kDrumsStrength] - kRiseStep) < 0.05f && only.earRises[kVoiceStrength] < kNothing);
     // 这段声音都在 440 Hz 以上，加低音只多一点
     CHECK(few.earRises[kLowStrength] < 2.0f);
     for (const Room room : {Room::kFromSystem, Room::kOwn}) {
